@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# uv
+.wip/
+
+# Secrets and local settings — never commit
+local.env
+*.env
+.env
+.env.*
+
+# Evaluation runs (regenerable, large; artifacts/ itself is committed)
+runs/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/

@@ -1,0 +1,4 @@
+# Keep text files LF so scripts run under Linux (WSL) and in the evaluator container.
+* text=auto eol=lf
+
+# Artifacts are stored byte for byte by the kit's own artifacts/.gitattributes.
