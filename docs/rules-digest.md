@@ -46,6 +46,10 @@
 | R33 | 동점 처리 | Stage 1 Writeup 점수 → 제출 시각 순 | "Ties break on Stage 1 Writeup score first, then earlier Kaggle submission timestamp." |
 | R34 | 제출 경로 | Kaggle Writeups 탭 → New Writeup → Project Links에 저장소 URL·본문 상단 40자 SHA → Submit. `ple-bench.com` 직접 접수는 닫힘 | How to Submit |
 | R35 | 시작점 코드 | `submission-template`, `sample_submissions/pi-opus`·`hermes-opus`·`agy-gemini` 중에서 시작 | How to Submit |
+| R36 | Stage 2 비용 산식 위치 | 대회 페이지 "average cost (cost calculations can be found here and here)"의 두 링크 = Google Cloud **Model Garden 가격표**(정식 모델)와 **Partner Models 가격표** | 페이지 링크 href: `https://cloud.google.com/model-garden/pricing`, `https://cloud.google.com/model-garden/partner-models/pricing`(2026-12-17 20:05 조회) |
+| R37 | 모델별 단가(정식 모델, 2026-12-17 20:05 조회) | Gemma 4 26B **$0.15 in / $0.60 out**(cache hit $0.015, 262K 컨텍스트) · Gemini 3.8 Flash **$1.50 / $7.50**(2026-12-31까지 도입가 $0.75/$3.75, **2027-01-01부터 정가**) · Gemini 4 Hydrogen $1.50 / $7.50 · Gemini 4 Neon $3.00 / $15.00 · Gemini 4 Carbon **$4.00 / $20.00**(2026-12-01부터) · Gemini 4 Argon $4.00 / $20.00 | `/1M tokens`, Global 리전. 표에 티어가 여러 개 있어 **가장 낮은 표준 티어**를 적었다(상위 티어는 2배) |
+| R38 | 판정 모델 단가 | Claude Opus 5.5 **$4.00 in / $20.00 out**, Batch $2.50/$12.50 | Partner Models 가격표 |
+| R39 | 비용 축의 실질 | 가장 싼 후보(Gemma $0.15/$0.60)와 가장 비싼 후보(Carbon $4/$20)의 **단가 차이 약 26배**(입력 26.7×, 출력 33.3×) | R37 계산 |
 
 ## 이 파일에서 남은 `[확인 필요]`
 
@@ -53,7 +57,7 @@
 |---|---|---|
 | R17 저장소 1 GiB | Overview 문단 없음 | kit README 원문 확인(12/18) |
 | R27 kit 경로·버전(Harbor 0.20.0) | Overview 미기재 | `google-research/ple` `kit/README.md` 원문 |
-| 모델별 단가·토큰 한도 | 대회 페이지에 없음(외부 가격표) | 각 제공자 가격표. 결정에는 불필요(R25로 로컬 $0 경로 확정) |
+| 모델별 단가·토큰 한도 | ~~대회 페이지에 없음~~ → **R37·R38로 해소**(2026-12-17 20:05 Model Garden 가격표 확인) | 남은 것: dev 과제 1건의 실제 토큰량(실측으로만 확정) |
 | 4세대 Gemini(carbon·neon·hydrogen·argon) 성능·크기 차이 | 대회 페이지에 설명 없음 | 첫 pilot 실측으로 대체 |
 | dev 29과제의 도메인 분포 | 페이지에 없음(Stage 2 56과제 분포만) | `eval/` 목록 확인 |
 
@@ -62,3 +66,4 @@
 1. **로컬 dev 비용은 $0으로 설계할 수 있다**(R25). 유료 지출은 "품질을 위해 상위 모델을 직접 돌려 보고 싶을 때"의 선택이지 제출 요건이 아니다. 지출 상한은 안전한 기본값 $0 + 조건부 소액으로 정하면 된다.
 2. **Stage 2 하네스는 2 CPU·4 GB·6h/과제 안에서 돌아야 한다**(R28). 모델은 프록시가 주입하므로 하네스에 로컬 추론을 넣지 않고, 컨텍스트·메모리를 4 GB 안에 맞춘다.
 3. **Cross-Model은 "최소 2개 모델, 이상적으로 계열 교차"(R26)** 이므로 동일 계열 2개도 요건은 채우되 배점상 불리하다. 제출 모델 1종 + 계열이 다른 1종(open-weight면 무료)으로 비교표를 만드는 것이 가장 싸다.
+4. **비용 축은 단가 차이가 26배까지 벌어진다**(R39). Gemma 4 26B($0.15/$0.60)를 기본으로 두면, 같은 토큰량에서 Carbon($4/$20)보다 약 26배 싸다. 다만 평균 0.138을 넘지 못하면 파레토에 아예 못 들어가므로(R13) **점수 하한과 비용을 함께 봐야 한다** — 이것이 pilot의 판정 기준이다.
