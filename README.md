@@ -55,6 +55,13 @@ a small catalog is offered to the model as its own tools and a large one stays b
 end to end: the word comes from the server, `/app/mcp.txt` holds it, and the harness's
 requests include `http` — the three things `kit check`'s `mcp` stage measures.
 
+Output cap (2026-12-18, from the first pilot): every model call now carries
+`max_tokens` (`PLE_MAX_OUTPUT_TOKENS`, 1600 in `submission.yaml`). The first pilot task on the
+local 26B model answered in one 8,755-token reply that took 856 s and never reached
+`write_file`, so the task scored 0 with one model call; a reply cut off at the cap now gets
+a one-line nudge to continue with tools instead of being treated as the final answer
+(`reports/P5-pilot-local.md`).
+
 ## Running the tests (no Docker, no paid model)
 
 ```bash

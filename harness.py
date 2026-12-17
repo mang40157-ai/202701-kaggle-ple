@@ -67,7 +67,10 @@ re-running it whole.
 and what remains uncertain. The grader reads that summary together with your files.
 
 Do not hard-code answers and do not read your own artifacts: the entry is re-run and re-graded \
-from scratch."""
+from scratch.
+- Keep chat replies short (a few sentences). Never paste a deliverable into the chat: call \
+`write_file` with its content. A reply that reaches the output limit is cut off; continue by \
+calling tools, not by restating yourself."""
 
 
 def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None) -> str:
@@ -148,6 +151,15 @@ async def solve(session, model: ModelClient | None = None) -> str:
             continue
 
         draft = (reply.content or "").strip()
+        if reply.finish_reason == "length":
+            # the answer was cut off by the output cap: ask for the next step in tools
+            messages.append({"role": "assistant", "content": draft or "(cut off)"})
+            messages.append({"role": "user", "content": (
+                "Your reply hit the output limit and was cut off. Do not repeat it: continue with "
+                "write_file (appending with append=true if the file is already started) and keep "
+                "the chat reply to a few sentences."
+            )})
+            continue
         if not draft:
             messages.append({"role": "user", "content": "Your last message was empty. Either call a tool or write the final answer."})
             continue

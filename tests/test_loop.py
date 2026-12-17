@@ -201,6 +201,20 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unknown_tool", tool_message["content"])
         self.assertIn("Verification: verified", final)
 
+    async def test_cut_off_reply_continues_instead_of_finishing(self):
+        """A reply stopped by the output cap is not the answer: the loop asks for tools."""
+        session = FakeSession("Write the memo to /app/memo.md.")
+        model = ScriptedModel([
+            Reply(content="# Memo\nThe cooling plant is sized", finish_reason="length"),
+            Reply(tool_calls=[write_call("/app/memo.md", "# Memo\n")], finish_reason="tool_calls"),
+            Reply(content="Wrote /app/memo.md."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("/app/memo.md", session.written)
+        nudge = [m for m in model.calls[1] if m.get("role") == "user"][-1]["content"]
+        self.assertIn("output limit", nudge)
+        self.assertIn("Verification: verified", final)
+
 
 if __name__ == "__main__":
     unittest.main()

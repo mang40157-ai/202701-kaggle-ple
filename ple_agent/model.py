@@ -21,6 +21,18 @@ from openai import AsyncOpenAI
 MAX_ATTEMPTS = 4
 BASE_TIMEOUT_SEC = 900.0
 CONNECT_TIMEOUT_SEC = 30.0
+# A local open-weight model will happily write a 9,000-token monologue when asked for a
+# memo, and one such call can cost a whole task's budget (measured on gemma4:26b: 856 s
+# for one call, no deliverable written). Every chat call is capped, so a long answer is
+# paid for in several short steps that can still end in write_file.
+DEFAULT_MAX_OUTPUT_TOKENS = 1600
+
+
+def _output_cap() -> int:
+    try:
+        return max(0, int(os.environ.get("PLE_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_OUTPUT_TOKENS
 
 
 class ModelError(RuntimeError):
@@ -97,8 +109,9 @@ class ModelClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        if max_output_tokens:
-            kwargs["max_tokens"] = max_output_tokens
+        limit = max_output_tokens if max_output_tokens is not None else _output_cap()
+        if limit:
+            kwargs["max_tokens"] = int(limit)
 
         last_error: ModelError | None = None
         for attempt in range(1, MAX_ATTEMPTS + 1):
