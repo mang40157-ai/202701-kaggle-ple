@@ -59,8 +59,16 @@ Output cap (2026-12-18, from the first pilot): every model call now carries
 `max_tokens` (`PLE_MAX_OUTPUT_TOKENS`, 1600 in `submission.yaml`). The first pilot task on the
 local 26B model answered in one 8,755-token reply that took 856 s and never reached
 `write_file`, so the task scored 0 with one model call; a reply cut off at the cap now gets
-a one-line nudge to continue with tools instead of being treated as the final answer
+a one-line nudge to continue with tools, and two cut-off replies in a row demand a tool call
 (`reports/P5-pilot-local.md`).
+
+Local pilot (2026-12-17 night, $0, `gemma4:26b`): six self-written tasks across the dev set's
+disciplines, two of them serving their data over MCP — **5/6 passed, mean 0.833, 1,506 s and
+159,861 in / 51,719 out tokens in total**; the one failure is a report-style task where the
+model wrote prose instead of calling `write_file` (`reports/P5-pilot-local.md`,
+`pilot/run_pilot.py`). The official dev set still needs a signed-in Hugging Face account that
+accepted the dataset's terms — without it `eval/run.py` answers 401, so `artifacts/` stays
+empty and that stage keeps warning.
 
 ## Running the tests (no Docker, no paid model)
 

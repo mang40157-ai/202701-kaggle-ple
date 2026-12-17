@@ -1,0 +1,15 @@
+# Pilot run limits (2026-12-17 night, revised from the first measurement)
+# Rule from the plan: a task's timeout is twice its first measured wall time, capped at
+# the benchmark's 6-hour per-task limit (21600 s). None of the six came near that.
+benchmark_limit_sec: 21600
+pilot_timeout_sec: 900        # 15 min: first measurements were 42-752 s
+model_calls_cap: 15           # the submission's own cap is 30; the pilot measured 4-18 calls
+max_output_tokens: 1600       # submission.yaml default; one call cost 856 s without it
+reserve_sec: 150              # stop starting new work when less than this is left
+measured_20261217:
+  pilot-wind-diaphragm: {wall_sec: 752, calls: 18, score: 0.0}
+  pilot-footing-settlement: {wall_sec: 104, calls: 5, score: 1.0}
+  pilot-cable-sizing: {wall_sec: 285, calls: 12, score: 1.0}
+  pilot-heat-rejection-lcc: {wall_sec: 210, calls: 10, score: 1.0}
+  pilot-chiller-redundancy: {wall_sec: 42, calls: 4, score: 1.0}
+  pilot-feeder-capacity: {wall_sec: 113, calls: 6, score: 1.0}

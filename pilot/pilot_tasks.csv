@@ -1,0 +1,7 @@
+id,domain,graded_by,timeout_sec,model_calls_cap,deliverables,mcp_tools
+pilot-wind-diaphragm,structural,local check (JSON fields),900,15,/app/shear.json;/app/shear.md,
+pilot-footing-settlement,civil,local check (JSON fields),900,15,/app/settlement.json;/app/settlement.md,
+pilot-cable-sizing,electrical,local check (JSON fields),900,15,/app/cable.json;/app/cable.md,
+pilot-heat-rejection-lcc,mechanical,local check (JSON fields),900,15,/app/lcc.json;/app/lcc.md,
+pilot-chiller-redundancy,mechanical,local check (JSON fields),900,15,/app/redundancy.json;/app/redundancy.md,chiller_plant_data
+pilot-feeder-capacity,electrical,local check (JSON fields),900,15,/app/capacity.json;/app/capacity.md,feeder_capacity
