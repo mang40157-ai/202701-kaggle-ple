@@ -29,7 +29,7 @@ PC에 아직 없다(`uv tool list` → No tools installed).
 
 ## 결과 2 — 개선판 런(night2, 2026-12-17 23:48~12-18 00:24)
 
-`pilot/results/night2/results.json` (PC 런 폴더 `202701-kaggle-ple/pilot/results/night2/`)
+`results.json` (집 PC `007 AI Ocastration/ple-pilot-results/night2/` — 엔트리 저장소 밖에 둔다: 저장소에 두면 kit `files` 단계가 "not committed"로 경고한다)
 
 | 과제 | 분야 | 점수 | 소요(초) | 호출 | 입력토큰 | 출력토큰 | 비고 |
 |---|---|---|---|---|---|---|---|
@@ -64,7 +64,7 @@ PC에 아직 없다(`uv tool list` → No tools installed).
 
 ## 결과 3 — 수정 3 적용 후 같은 과제 재실행(night3, 00:31~00:46)
 
-`pilot/results/night3/pilot-wind-diaphragm.json` → **0.0, 856초, 15호출, 39,300/24,000토큰,
+`ple-pilot-results/night3/pilot-wind-diaphragm.json` → **0.0, 856초, 15호출, 39,300/24,000토큰,
 요청 `{'exec': 1}`(서베이만), `Verification: model_error`, `Model issue: no task time left`**
 
 수정 3을 넣어도 같았다. 15회 **전부** 1,600토큰에서 잘렸고 `write_file`은 0회다. 넛지를

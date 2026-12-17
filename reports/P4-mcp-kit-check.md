@@ -49,6 +49,26 @@ dev-set artifacts".
     단어가 서버에서 오고 `/app/mcp.txt`에 그대로 쓰이며 요청에 `http`가 포함된다. 서버가 죽어도
     과제는 `done`으로 끝난다.
 
+## 최종 코드 재실행 (2026-12-18 00:59, 커밋 `673f3d9`) — 같은 결과
+
+출력 상한·잘림 넛지를 넣은 뒤 같은 명령으로 한 번 더 돌렸다(회귀 확인).
+
+| 단계 | 결과 | 원문 |
+|---|---|---|
+| submission.yaml | **PASS** | `ple-verified-harness: google-cloud/gemma-4-26b, egress none` |
+| files | **PASS** | `46 files` |
+| build | **PASS** | `bundle 115 MiB, built in 26 s; image plebench-serve:50f56fa23718b7b2` |
+| model | **PASS** | `Gemma 4 26B A4B answered in 1.8 s through the egress proxy` |
+| listen | **PASS** | `websocket accepted 1 s after start` |
+| smoke | **PASS** | `done in 8 s with 2 request(s), 3992 in / 186 out tokens` |
+| **mcp** | **PASS** | `mcp.txt written, done in 9 s with 6 request(s), 7399 in / 168 out tokens` |
+| cancel | **PASS** | `done within 10 s of the cancel` |
+| artifacts | WARN | `no artifacts/ yet` |
+
+중간에 한 번 `files: not committed` WARN이 났는데, 원인은 pilot 결과물을 엔트리 저장소 안
+`pilot/results/`에 두었기 때문이다. 결과 폴더를 저장소 밖(`007 AI Ocastration/ple-pilot-results/`)으로
+옮기자 `files`가 다시 PASS가 됐다. **엔트리 저장소에는 실행 산출물을 두지 않는다.**
+
 ## 남은 것
 
 - `artifacts` WARN은 dev 29과제 런(`eval/run.py`)이 있어야 사라진다. 그 런은 HF 게이트
