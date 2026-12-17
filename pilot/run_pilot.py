@@ -576,21 +576,22 @@ def main() -> int:
                         help="OpenAI-compatible base URL; a bare host:port is accepted")
     parser.add_argument("--model", default="gemma-4-26b")
     parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", "local"))
-    parser.add_argument("--api-key-file", default="",
-                        help="read MODEL_PROXY_KEY from this env file instead of --api-key")
+    parser.add_argument("--proxy-config", default="",
+                        help="the kit's proxy env file; its MODEL_PROXY_KEY is used as the API key, "
+                             "so no secret is written on a command line")
     parser.add_argument("--tasks", default="", help="comma-separated task ids (default: all six)")
     parser.add_argument("--out", default="")
     parser.add_argument("--max-calls", type=int, default=30)
     parser.add_argument("--reflections", type=int, default=2)
     args = parser.parse_args()
-    if args.api_key_file:
-        for line in Path(args.api_key_file).read_text(encoding="utf-8", errors="replace").splitlines():
+    if args.proxy_config:
+        for line in Path(args.proxy_config).read_text(encoding="utf-8", errors="replace").splitlines():
             name, _, value = line.partition("=")
             if name.strip() == "MODEL_PROXY_KEY" and value.strip():
                 args.api_key = value.strip().strip("'\"")
                 break
         else:
-            print(f"no MODEL_PROXY_KEY in {args.api_key_file}", file=sys.stderr)
+            print(f"no MODEL_PROXY_KEY in {args.proxy_config}", file=sys.stderr)
             return 2
     if "://" not in args.base_url:
         args.base_url = "http://" + args.base_url
