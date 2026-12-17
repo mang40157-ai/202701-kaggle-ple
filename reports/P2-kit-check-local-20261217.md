@@ -59,7 +59,7 @@ harness's dev-set artifacts: run `uv run python eval/run.py <entry>` …".
 
 - Preload the model before the check so the model stage does not pay the load time:
   `curl -s localhost:11434/api/generate -H "Content-Type: application/json" -d '{"model":"gemma4:26b","keep_alive":-1,"prompt":""}'`
-  (26 GB of weights load in 40 s here, and the stage has 150 s per call).
+  (18 GB of weights load in 40 s here, and the stage allows 150 s per call).
 - The MCP stage is the long one (about 7 minutes on `e4b`, 12 model requests on `26b`);
   run the check in the background and read its log rather than waiting on one call.
 - The proxies stay resident on the PC while the bridge is up: `local/ollama_proxy.py`
