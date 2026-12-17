@@ -215,6 +215,20 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("output limit", nudge)
         self.assertIn("Verification: verified", final)
 
+    async def test_two_capped_replies_demand_a_tool_call(self):
+        """18 capped replies with no tool call happened once (pilot, gemma4:26b)."""
+        session = FakeSession("Compute the shear and write /app/shear.json.")
+        model = ScriptedModel([
+            Reply(content="Let me work through the loads", finish_reason="length"),
+            Reply(content="The diaphragm shear follows from", finish_reason="length"),
+            Reply(tool_calls=[write_call("/app/shear.json", "{\"total_shear_kip\": 28.8}")],
+                  finish_reason="tool_calls"),
+            Reply(content="Wrote /app/shear.json with the 28.8 kip total."),
+        ])
+        await solve(session, model)
+        second_nudge = [m for m in model.calls[2] if m.get("role") == "user"][-1]["content"]
+        self.assertIn("must be one tool call", second_nudge)
+
 
 if __name__ == "__main__":
     unittest.main()

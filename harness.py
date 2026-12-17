@@ -109,6 +109,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
 
     model_calls = 0
     reflections = 0
+    capped_rounds = 0
     last_violation_signature = ""
     previous_verdict: dict | None = None
     draft = ""
@@ -152,13 +153,24 @@ async def solve(session, model: ModelClient | None = None) -> str:
 
         draft = (reply.content or "").strip()
         if reply.finish_reason == "length":
-            # the answer was cut off by the output cap: ask for the next step in tools
+            # The reply was cut off by the output cap. One cut-off answer can be a long
+            # derivation; two in a row with no tool call means the model is writing prose
+            # instead of working (measured on gemma4:26b: 18 capped replies, no tool call).
+            capped_rounds += 1
             messages.append({"role": "assistant", "content": draft or "(cut off)"})
-            messages.append({"role": "user", "content": (
-                "Your reply hit the output limit and was cut off. Do not repeat it: continue with "
-                "write_file (appending with append=true if the file is already started) and keep "
-                "the chat reply to a few sentences."
-            )})
+            if capped_rounds >= 2:
+                guidance = (
+                    "Stop writing prose. Your next message must be one tool call and nothing else: "
+                    "`calculate` for a number, `convert_units` for a unit change, `write_file` for "
+                    "a deliverable. Do not explain the answer in the chat."
+                )
+            else:
+                guidance = (
+                    "Your reply hit the output limit and was cut off. Do not repeat it: put the "
+                    "content in a file with write_file (append=true if the file is already started) "
+                    "and keep the chat reply to a few sentences."
+                )
+            messages.append({"role": "user", "content": guidance})
             continue
         if not draft:
             messages.append({"role": "user", "content": "Your last message was empty. Either call a tool or write the final answer."})
