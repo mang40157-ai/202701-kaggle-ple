@@ -1,0 +1,10 @@
+# Local test run after the MCP client (Phase 2)
+# command: python -m unittest discover -s tests -t .
+# Python 3.12.16 / openai 2.54.0 / websockets 15.0.1
+# run at: 2026-12-17 23:07:30 KST
+
+..................
+----------------------------------------------------------------------
+Ran 104 tests in 12.993s
+
+OK

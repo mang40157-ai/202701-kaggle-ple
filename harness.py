@@ -3,17 +3,20 @@
 One task runs as:
 
 1. survey      - list what the container holds (no model call);
-2. structure   - `parse_input` on the instruction, so quantities, constraint
+2. MCP         - if the task gave `mcp_servers`, initialize them and read their
+                 tool catalogs (no model call; a down server only logs);
+3. structure   - `parse_input` on the instruction, so quantities, constraint
                  sentences, citations and deliverable paths are explicit;
-3. work loop   - the model plans and calls tools; every number it reports is
+4. work loop   - the model plans and calls tools; every number it reports is
                  meant to come from `calculate` or `convert_units`, not from
-                 mental arithmetic;
-4. verify      - `check_constraints` scans the draft answer for wrong unit
+                 mental arithmetic; an MCP answer comes from the task's own
+                 server through `mcp_call` or that tool's own name;
+5. verify      - `check_constraints` scans the draft answer for wrong unit
                  equalities, contradicted clauses and open force/moment sums;
-5. reflection  - up to two rounds feeding only the violations back; the loop
+6. reflection  - up to two rounds feeding only the violations back; the loop
                  stops early when a round changes nothing, when the call budget
                  is spent, or when the task's time is nearly up;
-6. finish      - make sure the deliverables exist, then send `done` with the
+7. finish      - make sure the deliverables exist, then send `done` with the
                  final message the grader reads.
 """
 
@@ -24,9 +27,10 @@ import os
 
 from ple_agent import constraints as constraints_module
 from ple_agent import parse as parse_module
+from ple_agent.mcp import McpClient
 from ple_agent.model import ModelClient, ModelError, dump_tool_arguments
 from ple_agent.protocol import Cancelled, TaskError
-from ple_agent.tools import TOOL_SCHEMAS, ToolRunner, env_int, to_json
+from ple_agent.tools import ToolRunner, env_int, to_json
 
 MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 30)
 MAX_REFLECTIONS = env_int("PLE_MAX_REFLECTIONS", 2)
@@ -41,6 +45,9 @@ task's files, its MCP servers and your own reasoning.
 How to work:
 - Read the task and the provided files before computing anything. `parse_input` gives you the \
 quantities, units, constraints, citations and deliverable paths it found.
+- If the task lists MCP servers, their tools hold the project's data (documents, spreadsheets, \
+email, CAD). Call the tool the task names, or `mcp_list_tools` to find it and `mcp_call` to run it. \
+A value a tool returns is the task's answer: copy it exactly, do not retype or reformat it.
 - Plan briefly, then work step by step. Use `exec` to inspect and convert files, `read_file` and \
 `write_file` for deliverables.
 - Never do engineering arithmetic in your head. Every number you report must come from \
@@ -63,15 +70,16 @@ Do not hard-code answers and do not read your own artifacts: the entry is re-run
 from scratch."""
 
 
-def _user_prompt(session, survey: dict, parsed: dict) -> str:
+def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None) -> str:
     limits = session.limits or {}
     budget = limits.get("agent_timeout_sec")
     budget_text = f"{int(budget)} seconds of task time" if isinstance(budget, (int, float)) else "no fixed limit"
+    mcp_text = mcp.catalog_text() if mcp is not None else "none"
     return (
         f"Task instruction:\n{session.instruction.strip()}\n\n"
         f"Workdir: {session.workdir}\n"
         f"Time budget: {budget_text}\n"
-        f"MCP servers: {json.dumps(session.mcp_servers, ensure_ascii=False) if session.mcp_servers else 'none'}\n\n"
+        f"MCP servers and their tools:\n{mcp_text}\n\n"
         f"Initial listing:\n{survey['listing']}\n\n"
         f"Structured reading of the instruction (deterministic):\n"
         f"{json.dumps({k: parsed[k] for k in ('quantities', 'unrecognized_units', 'constraints', 'citations', 'deliverables', 'missing')}, ensure_ascii=False)[:6000]}\n\n"
@@ -83,7 +91,8 @@ def _user_prompt(session, survey: dict, parsed: dict) -> str:
 async def solve(session, model: ModelClient | None = None) -> str:
     """Runs one task and returns the final message to send with `done`."""
     client = model or ModelClient(session)
-    tools = ToolRunner(session)
+    mcp = await _start_mcp(session)
+    tools = ToolRunner(session, mcp=mcp)
     await session.log(f"harness start: session={session.session_id or 'unknown'} workdir={session.workdir}")
 
     survey = await tools.survey()
@@ -92,7 +101,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
 
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": _user_prompt(session, survey, parsed)},
+        {"role": "user", "content": _user_prompt(session, survey, parsed, mcp)},
     ]
 
     model_calls = 0
@@ -108,7 +117,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
             stop_reason = "time"
             break
         try:
-            reply = await client.chat(messages, TOOL_SCHEMAS)
+            reply = await client.chat(messages, tools.schemas())
         except Cancelled:
             raise
         except ModelError as exc:
@@ -168,7 +177,25 @@ async def solve(session, model: ModelClient | None = None) -> str:
         draft = await _ask_for_summary(client, messages, session)
 
     draft = await _ensure_deliverables(client, messages, tools, session, parsed, draft, model_calls)
-    return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error)
+    return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error,
+                         mcp)
+
+
+async def _start_mcp(session) -> McpClient:
+    """Builds the task's MCP client; a server that cannot answer is logged, not fatal."""
+    client = McpClient(session, getattr(session, "mcp_servers", []) or [])
+    if not client.servers:
+        return client
+    await client.start()
+    tool_count = len(client.tools)
+    direct = sum(1 for tool in client.tools if tool.native)
+    await session.log(
+        f"mcp: {len(client.servers)} server(s), {tool_count} tool(s), {direct} offered directly; "
+        f"issues: {len(client.errors) + len(client.notes)}"
+    )
+    for issue in client.errors + client.notes:
+        await session.log(f"mcp: {issue}")
+    return client
 
 
 def _out_of_time(session) -> bool:
@@ -240,7 +267,7 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
         ),
     })
     try:
-        reply = await client.chat(messages, TOOL_SCHEMAS)
+        reply = await client.chat(messages, tools.schemas())
     except (ModelError, Cancelled):
         return answer
     await _report_usage(session, client.model, reply)
@@ -258,7 +285,8 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
 
 
 def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_reason: str,
-                   reflections: int, model_calls: int, last_error: str) -> str:
+                   reflections: int, model_calls: int, last_error: str,
+                   mcp: McpClient | None = None) -> str:
     files = ", ".join(session.written) if session.written else "none"
     parts = [answer.strip() or "(the agent produced no written answer)"]
     parts.append("")
@@ -269,6 +297,11 @@ def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_r
     parts.append(f"Verification: {stop_reason}; reflection rounds: {reflections}; model calls: {model_calls}.")
     if parsed["missing"]["no_named_deliverable_path"] and not session.written:
         parts.append("Note: the task did not name a deliverable path and no file was written.")
+    if mcp is not None and mcp.servers:
+        parts.append(
+            f"MCP: {len(mcp.servers)} server(s), {len(mcp.tools)} tool(s) listed, "
+            f"{sum(server.requests for server in mcp.servers)} request(s)."
+        )
     if tools.errors:
         unique = list(dict.fromkeys(tools.errors))[:5]
         parts.append("Tool issues: " + "; ".join(unique))

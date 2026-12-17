@@ -197,15 +197,17 @@ class FakeEvaluator:
                 if kind == "error":
                     self.done = message
                     return message
-                reply = self._handle_request(message)
+                reply = await self._handle_request(message)
                 await ws.send(json.dumps(reply))
                 if cancel_after_requests and len([t for t in self.request_types if t in ("exec", "read_file", "write_file")]) >= cancel_after_requests:
                     await ws.send(json.dumps({"type": "cancel"}))
         return self.done or {}
 
-    def _handle_request(self, message: dict) -> dict:
+    async def _handle_request(self, message: dict) -> dict:
         rid = message.get("id")
         kind = message.get("type")
+        if kind == "http":
+            return await asyncio.to_thread(self._http, message)
         if kind == "exec":
             return {
                 "type": "result", "id": rid, "ok": True, "exit_code": 0, "truncated": False, "timed_out": False,
@@ -227,6 +229,30 @@ class FakeEvaluator:
                 handle.write(data)
             return {"type": "result", "id": rid, "ok": True, "size": len(data)}
         return {"type": "result", "id": rid, "ok": False, "error": f"unsupported request: {kind}"}
+
+    def _http(self, message: dict) -> dict:
+        """Serves an `http` request the way the relay does: POST it, return the reply."""
+        import urllib.error
+        import urllib.request
+
+        rid = message.get("id")
+        headers = {str(k): str(v) for k, v in (message.get("headers") or {}).items()}
+        body = base64.b64decode(message.get("body_b64") or "")
+        request = urllib.request.Request(message["url"], data=body, headers=headers,
+                                         method=str(message.get("method") or "POST").upper())
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return {"type": "result", "id": rid, "ok": True, "status": response.status,
+                        "headers": {k: v for k, v in response.headers.items()},
+                        "body_b64": base64.b64encode(response.read()).decode(), "truncated": False}
+        except urllib.error.HTTPError as exc:
+            return {"type": "result", "id": rid, "ok": True, "status": exc.code,
+                    "headers": {k: v for k, v in exc.headers.items()},
+                    "body_b64": base64.b64encode(exc.read()).decode(), "truncated": False}
+        except (urllib.error.URLError, OSError) as exc:
+            # what the relay answers when the task container cannot reach the URL
+            return {"type": "result", "id": rid, "ok": False,
+                    "error": f"could not connect: {exc}"}
 
 
 TASK = {

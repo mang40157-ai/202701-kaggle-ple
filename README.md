@@ -18,38 +18,42 @@ structural, civil, electrical and mechanical engineering).
 submission.yaml      how to install and start the harness, and which model it calls
 serve.py             the harness (WebSocket server on $PORT)
 harness.py           task loop: protocol client, verification loop, tool use
-tests/               local unit, loop, WebSocket smoke and cancel tests
+ple_agent/           protocol, model, MCP, unit table, calculator, references, tools
+tests/               local unit, loop, MCP, WebSocket smoke and cancel tests
 artifacts/           dev-set output exported by `eval/run.py` (from 2026-12-26)
 verify/              repository checks (planned with the first artifacts)
 reports/             gate evidence: command, full output, exit code
-docs/writeup.md      the Kaggle Writeup text (<= 2,000 words, 3 figures; planned)
+docs/                rules digest, MCP notes, the Writeup text (planned)
 LICENSE              Apache-2.0
 ```
 
 ## Status
 
 Phase 1 (2026-12-17): the entry skeleton is in place and passes the official kit's
-`submission.yaml` validation (`uv run python -m kit validate`, exit 0) and 86 local
-unit/smoke tests (`reports/P1-local-tests.log`).
+`submission.yaml` validation (`uv run python -m kit validate`, exit 0) and the local
+test suite (`reports/P1-local-tests.log`).
 
 ```
 submission.yaml      validated: name, google-cloud/gemma-4-26b, install, serve, env
 serve.py             binds 0.0.0.0:$PORT, one task per WebSocket, always ends with done
 harness.py           5-step loop, deterministic tools first, reflection capped at 2
-ple_agent/           protocol client, model client, unit table, calculator,
+ple_agent/           protocol client, model client, MCP client, unit table, calculator,
                      reference table, constraint checks, tool catalogue
-tests/               86 tests incl. a WebSocket smoke and a cancel test
+tests/               104 tests incl. a WebSocket smoke, a cancel test and the MCP stage
 reports/             gate evidence (command, output, exit code)
 ```
 
-The full `kit check` now runs on the home PC at $0 (`reports/P2-kit-check-local-20261217.md`):
+The full `kit check` runs on the home PC at $0 (`reports/P2-kit-check-local-20261217.md`):
 build, model, listen, smoke and cancel pass against a local `gemma4:26b` behind
-`local/ollama_proxy.py`; only `mcp` (no MCP client yet, Phase 2) and `artifacts`
-(nothing produced until the dev-set run) warn.
+`local/ollama_proxy.py`; only `artifacts` warns (nothing produced until the dev-set run).
 
-Next: the pilot six dev tasks, then `artifacts/` from the 29 dev tasks, and the MCP
-client for tasks that serve applications; `kit check` warns, but does not fail, until
-the MCP client lands.
+Phase 2 (2026-12-18): the MCP client is in (`ple_agent/mcp.py`). The task's
+`mcp_servers` are initialized over the protocol's `http` request (Streamable HTTP,
+JSON-RPC 2.0, `Mcp-Session-Id` and `MCP-Protocol-Version` reused, JSON or SSE replies),
+a small catalog is offered to the model as its own tools and a large one stays behind
+`mcp_call`/`mcp_list_tools`. `tests/test_mcp_e2e.py` runs the kit's MCP stage wording
+end to end: the word comes from the server, `/app/mcp.txt` holds it, and the harness's
+requests include `http` — the three things `kit check`'s `mcp` stage measures.
 
 ## Running the tests (no Docker, no paid model)
 

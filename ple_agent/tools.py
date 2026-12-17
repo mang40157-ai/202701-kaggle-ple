@@ -1,15 +1,19 @@
 """Tool catalogue and dispatcher.
 
-Nine tools, each with a fixed contract:
+Nine tools with a fixed contract, plus the task's MCP tools when it has any:
 
 * four work on the task container through the protocol - `exec`, `read_file`,
   `write_file`, `list_files`;
 * five are deterministic and run inside the serve container - `parse_input`,
-  `convert_units`, `calculate`, `check_constraints`, `lookup_reference`.
+  `convert_units`, `calculate`, `check_constraints`, `lookup_reference`;
+* the MCP tools come from the task's `mcp_servers` (ple_agent/mcp.py): a small
+  catalog is offered directly (`mcp__<server>__<tool>`), and everything is
+  reachable through `mcp_call`, with `mcp_list_tools` to search a large catalog.
 
 A tool never returns a guess: an unknown unit, an unparsable expression, a
-missing file, an unverifiable citation and a failed command all come back as an
-explicit error or `unverified` so the loop can react to it.
+missing file, an unverifiable citation, a failed command and an MCP server that
+cannot answer all come back as an explicit error or `unverified` so the loop can
+react to it.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from . import guard
 from . import parse as parse_module
 from . import reference as reference_module
 from . import units as unit_table
+from .mcp import McpClient, McpError
 from .protocol import Cancelled, TaskError
 
 MAX_TOOL_RESULT_CHARS = 12_000
@@ -207,26 +212,82 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+MCP_GENERIC_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call",
+            "description": "Call a tool on one of the task's MCP servers. Use this for any MCP tool that is "
+                           "not offered as its own tool, and for a tool you found with mcp_list_tools. "
+                           "Returns the tool's text; when the task asks for a value a tool returns, "
+                           "use exactly what comes back.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name from the task's list."},
+                    "tool": {"type": "string", "description": "Tool name on that server."},
+                    "arguments": {
+                        "type": "object",
+                        "description": "Arguments for the tool, matching its input schema.",
+                    },
+                },
+                "required": ["server", "tool"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_list_tools",
+            "description": "Search the task's MCP tool catalog by name or description. Use it when the tool "
+                           "you need is not already offered as its own tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Words to match in a tool name or description."},
+                    "server": {"type": "string", "description": "Limit to one MCP server."},
+                    "limit": {"type": "integer", "description": "How many tools to return (default 20, max 60)."},
+                },
+                "required": [],
+            },
+        },
+    },
+]
+
+
 class ToolRunner:
     """Executes tool calls and records what happened for the final message."""
 
-    def __init__(self, session: Any, default_paths: list[str] | None = None):
+    def __init__(self, session: Any, default_paths: list[str] | None = None,
+                 mcp: McpClient | None = None):
         self.session = session
         self.default_paths = list(default_paths or [])
+        self.mcp = mcp
         self.calls: list[str] = []
         self.errors: list[str] = []
+
+    def schemas(self) -> list[dict[str, Any]]:
+        """The tool schemas for this task's model calls."""
+        if self.mcp is None or not self.mcp.servers:
+            return list(TOOL_SCHEMAS)
+        return list(TOOL_SCHEMAS) + self.mcp.schemas() + MCP_GENERIC_SCHEMAS
 
     # ------------------------------------------------------------- dispatch
     async def run(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(name)
         handler = getattr(self, f"_tool_{name}", None)
+        if handler is None and self.mcp is not None and self.mcp.tool_by_native(name) is not None:
+            handler = self._tool_mcp_native
         if handler is None:
             return {"ok": False, "error": "unknown_tool", "message": f"no such tool: {name}"}
         try:
+            if handler == self._tool_mcp_native:
+                return await handler(name, arguments or {})
             result = await handler(arguments or {})
         except Cancelled:
             raise
-        except (TaskError, unit_table.UnitError, calculate_module.CalcError, guard.GuardError) as exc:
+        except (TaskError, unit_table.UnitError, calculate_module.CalcError, guard.GuardError,
+                McpError) as exc:
             message = getattr(exc, "message", str(exc))
             self.errors.append(f"{name}: {message}")
             payload = exc.as_dict() if hasattr(exc, "as_dict") else {"ok": False, "error": type(exc).__name__}
@@ -362,6 +423,75 @@ class ToolRunner:
                 "nothing found: do not present this as verified"
             ),
         }
+
+    # ------------------------------------------------------------ MCP tools
+    async def _tool_mcp_native(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        tool = self.mcp.tool_by_native(name) if self.mcp is not None else None
+        if tool is None:
+            return {"ok": False, "error": "unknown_tool", "message": f"no such MCP tool: {name}"}
+        return self._mcp_payload(await self.mcp.call(tool.server, tool.name, args))
+
+    async def _tool_mcp_call(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.mcp is None or not self.mcp.servers:
+            return {"ok": False, "error": "no_mcp_servers",
+                    "message": "this task was given no MCP servers"}
+        server = str(args.get("server") or "").strip()
+        if not server and len(self.mcp.servers) == 1:
+            server = self.mcp.servers[0].name
+        tool = str(args.get("tool") or "").strip()
+        if not server or not tool:
+            return {"ok": False, "error": "missing_argument",
+                    "message": "server and tool are both required"}
+        arguments = args.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except ValueError as exc:
+                return {"ok": False, "error": "bad_arguments",
+                        "message": f"arguments must be a JSON object: {exc}"}
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return {"ok": False, "error": "bad_arguments", "message": "arguments must be a JSON object"}
+        return self._mcp_payload(await self.mcp.call(server, tool, arguments))
+
+    async def _tool_mcp_list_tools(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.mcp is None or not self.mcp.servers:
+            return {"ok": False, "error": "no_mcp_servers",
+                    "message": "this task was given no MCP servers"}
+        query = str(args.get("query") or "").strip().lower()
+        server = str(args.get("server") or "").strip()
+        limit = max(1, min(int(args.get("limit") or 20), 60))
+        matched: list[dict[str, Any]] = []
+        for tool in self.mcp.tools:
+            if server and tool.server.lower() != server.lower():
+                continue
+            haystack = f"{tool.name} {tool.description}".lower()
+            if query and not all(word in haystack for word in query.split()):
+                continue
+            matched.append({"server": tool.server, "name": tool.name,
+                            "description": tool.description[:200],
+                            "parameters": list((tool.input_schema.get("properties") or {}).keys())[:20]})
+        payload: dict[str, Any] = {
+            "ok": True,
+            "total": len(matched),
+            "tools": matched[:limit],
+            "servers": [s.name for s in self.mcp.servers],
+        }
+        if len(matched) > limit:
+            payload["note"] = f"showing {limit} of {len(matched)}; narrow the query to see the rest"
+        if not matched and self.mcp.errors:
+            payload["mcp_issues"] = self.mcp.errors[:5]
+        return payload
+
+    def _mcp_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Adds the one instruction an MCP result needs to be used correctly."""
+        if payload.get("ok") and payload.get("text"):
+            payload["note"] = (
+                "If the task asks for this value (or a file holding it), write exactly the text "
+                "returned, with write_file, at the path the task names."
+            )
+        return payload
 
     # -------------------------------------------------------------- helpers
     async def survey(self) -> dict[str, Any]:
