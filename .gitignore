@@ -27,3 +27,6 @@ desktop.ini
 # Editors
 .vscode/
 .idea/
+
+# Local model proxy run files (generated, key stays on the machine)
+local/run/
