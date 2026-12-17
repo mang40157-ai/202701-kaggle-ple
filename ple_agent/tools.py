@@ -1,0 +1,378 @@
+"""Tool catalogue and dispatcher.
+
+Nine tools, each with a fixed contract:
+
+* four work on the task container through the protocol - `exec`, `read_file`,
+  `write_file`, `list_files`;
+* five are deterministic and run inside the serve container - `parse_input`,
+  `convert_units`, `calculate`, `check_constraints`, `lookup_reference`.
+
+A tool never returns a guess: an unknown unit, an unparsable expression, a
+missing file, an unverifiable citation and a failed command all come back as an
+explicit error or `unverified` so the loop can react to it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from . import calc as calculate_module
+from . import constraints as constraints_module
+from . import parse as parse_module
+from . import reference as reference_module
+from . import units as unit_table
+from .protocol import Cancelled, TaskError
+
+MAX_TOOL_RESULT_CHARS = 12_000
+MAX_LOOKUP_FILES = 4
+MAX_LOOKUP_BYTES = 1_000_000
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "exec",
+            "description": "Run a bash command inside the task container, in the task workdir. "
+                           "Each call is a fresh subshell: files persist, cd and exports do not.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run."},
+                    "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 120, max 600)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file from the task container. Paths may be absolute or relative to the workdir.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "max_bytes": {"type": "integer", "description": "Refuse files larger than this (default 2000000)."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write a deliverable file in the task container. Creates parent directories. "
+                           "Content is written exactly as given.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "append": {"type": "boolean", "description": "Append instead of replacing (default false)."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files under a directory in the task container, with sizes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory (default the task workdir)."},
+                    "depth": {"type": "integer", "description": "How deep to walk (default 2, max 4)."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "parse_input",
+            "description": "Deterministically extract quantities with units, constraint sentences, code citations "
+                           "and deliverable paths from text. Use it before planning, and on provided documents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to parse."},
+                    "path": {"type": "string", "description": "Instead of text, a file in the task container to read and parse."},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "convert_units",
+            "description": "Convert a value between engineering units with an exact, fixed factor table. "
+                           "Unknown units, dimension mismatches and temperatures below absolute zero are errors.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "number"},
+                    "from_unit": {"type": "string"},
+                    "to_unit": {"type": "string"},
+                },
+                "required": ["value", "from_unit", "to_unit"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate",
+            "description": "Evaluate an arithmetic expression safely and recompute it a second way. "
+                           "Numbers may come from variables. Report a value only after this tool confirms it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {"type": "string", "description": "e.g. (12*4.4482216152605)/0.00064516"},
+                    "variables": {"type": "object", "description": "Name to number, usable in the expression."},
+                    "digits": {"type": "integer", "description": "Round the reported value to this many decimals."},
+                },
+                "required": ["expression"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_constraints",
+            "description": "Deterministically check an answer: unit/dimension consistency of every written equality, "
+                           "cited clause values against the local reference table, and force/moment closure. "
+                           "Returns violations and items it could not verify.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Answer text to scan."},
+                    "checks": {
+                        "type": "array",
+                        "description": "Explicit comparisons.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "lhs": {"type": "object", "properties": {"value": {"type": "number"}, "unit": {"type": "string"}}},
+                                "relation": {"type": "string", "enum": ["<=", ">=", "==", "<", ">"]},
+                                "rhs": {"type": "object", "properties": {"value": {"type": "number"}, "unit": {"type": "string"}}},
+                            },
+                            "required": ["lhs", "relation", "rhs"],
+                        },
+                    },
+                    "equilibrium": {
+                        "type": "object",
+                        "description": "Sum of forces/moments to check against zero.",
+                        "properties": {
+                            "fx": {"type": "number"}, "fy": {"type": "number"}, "fz": {"type": "number"},
+                            "mx": {"type": "number"}, "my": {"type": "number"}, "mz": {"type": "number"},
+                            "tolerance": {"type": "number"}, "unit": {"type": "string"},
+                        },
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_reference",
+            "description": "Find an exact passage in the provided task documents (with file and line numbers), and "
+                           "compare it with the local code table. There is no web access: an item that cannot be found "
+                           "comes back unverified, and must not be cited as confirmed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Files to search. Default: the files found at the task start.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+
+class ToolRunner:
+    """Executes tool calls and records what happened for the final message."""
+
+    def __init__(self, session: Any, default_paths: list[str] | None = None):
+        self.session = session
+        self.default_paths = list(default_paths or [])
+        self.calls: list[str] = []
+        self.errors: list[str] = []
+
+    # ------------------------------------------------------------- dispatch
+    async def run(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(name)
+        handler = getattr(self, f"_tool_{name}", None)
+        if handler is None:
+            return {"ok": False, "error": "unknown_tool", "message": f"no such tool: {name}"}
+        try:
+            result = await handler(arguments or {})
+        except Cancelled:
+            raise
+        except (TaskError, unit_table.UnitError, calculate_module.CalcError) as exc:
+            message = getattr(exc, "message", str(exc))
+            self.errors.append(f"{name}: {message}")
+            payload = exc.as_dict() if hasattr(exc, "as_dict") else {"ok": False, "error": type(exc).__name__}
+            payload.setdefault("message", message)
+            return payload
+        except Exception as exc:  # a tool must never kill the loop
+            self.errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            return {"ok": False, "error": "tool_failed", "message": f"{type(exc).__name__}: {exc}"}
+        return result
+
+    # ---------------------------------------------------------------- tools
+    async def _tool_exec(self, args: dict[str, Any]) -> dict[str, Any]:
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return {"ok": False, "error": "empty_command", "message": "command is required"}
+        timeout = int(args.get("timeout_sec") or 120)
+        result = await self.session.exec(command, timeout_sec=timeout)
+        return {"ok": result["exit_code"] == 0, **result}
+
+    async def _tool_read_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"ok": False, "error": "missing_path", "message": "path is required"}
+        max_bytes = int(args.get("max_bytes") or 2_000_000)
+        text = await self.session.read_text(path, max_bytes=max_bytes)
+        return {"ok": True, "path": path, "bytes": len(text.encode()), "content": _clip(text)}
+
+    async def _tool_write_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"ok": False, "error": "missing_path", "message": "path is required"}
+        content = args.get("content")
+        if content is None:
+            return {"ok": False, "error": "missing_content", "message": "content is required (send an empty string for an empty file)"}
+        size = await self.session.write_text(path, str(content), append=bool(args.get("append")))
+        return {"ok": True, "path": path, "bytes": size}
+
+    async def _tool_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
+        path = str(args.get("path") or self.session.workdir or ".")
+        depth = max(1, min(int(args.get("depth") or 2), 4))
+        command = (
+            f"find {_shell_quote(path)} -maxdepth {depth} \\( -type f -o -type l \\) "
+            "-printf '%s\\t%s\\n' 2>/dev/null | head -300"
+        )
+        result = await self.session.exec(command, timeout_sec=60)
+        return {"ok": result["exit_code"] == 0, "path": path, "files": result["output"]}
+
+    async def _tool_parse_input(self, args: dict[str, Any]) -> dict[str, Any]:
+        text = args.get("text")
+        path = str(args.get("path") or "").strip()
+        if not text and path:
+            text = await self.session.read_text(path)
+        if not text:
+            text = self.session.instruction
+        return parse_module.parse_input(str(text))
+
+    async def _tool_convert_units(self, args: dict[str, Any]) -> dict[str, Any]:
+        return unit_table.convert(args.get("value"), args.get("from_unit"), args.get("to_unit"))
+
+    async def _tool_calculate(self, args: dict[str, Any]) -> dict[str, Any]:
+        variables = args.get("variables") or {}
+        if not isinstance(variables, dict):
+            return {"ok": False, "error": "bad_variables", "message": "variables must be an object of name to number"}
+        digits = args.get("digits")
+        return calculate_module.calculate(str(args.get("expression") or ""), variables, digits)
+
+    async def _tool_check_constraints(self, args: dict[str, Any]) -> dict[str, Any]:
+        checks = args.get("checks")
+        if checks is not None and not isinstance(checks, list):
+            return {"ok": False, "error": "bad_checks", "message": "checks must be an array"}
+        equilibrium = args.get("equilibrium")
+        if equilibrium is not None and not isinstance(equilibrium, dict):
+            return {"ok": False, "error": "bad_equilibrium", "message": "equilibrium must be an object"}
+        return constraints_module.check_constraints(
+            text=str(args.get("text") or ""),
+            checks=checks,
+            equilibrium=equilibrium,
+        )
+
+    async def _tool_lookup_reference(self, args: dict[str, Any]) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "error": "missing_query", "message": "query is required"}
+        paths = args.get("paths")
+        if not isinstance(paths, list) or not paths:
+            paths = self.default_paths
+        hits: list[dict[str, Any]] = []
+        searched: list[str] = []
+        for path in list(paths)[:MAX_LOOKUP_FILES]:
+            try:
+                text = await self.session.read_text(str(path), max_bytes=MAX_LOOKUP_BYTES)
+            except (TaskError, Cancelled):
+                continue
+            searched.append(str(path))
+            hits.extend(reference_module.search_text(text, query, path=str(path), limit=3))
+        table_hits = reference_module.search(query, limit=3)
+        status = "found" if hits else ("table_only" if table_hits else "unverified")
+        return {
+            "ok": True,
+            "status": status,
+            "query": query,
+            "document_hits": hits[:6],
+            "searched_files": searched,
+            "table_hits": table_hits,
+            "note": "" if hits else (
+                "no matching passage in the provided material; use the table only as a cross-check, "
+                "and state that the value is unconfirmed" if table_hits else
+                "nothing found: do not present this as verified"
+            ),
+        }
+
+    # -------------------------------------------------------------- helpers
+    async def survey(self) -> dict[str, Any]:
+        """A cheap look at what the task put in the container before the first model call."""
+        listing = ""
+        try:
+            result = await self.session.exec(
+                "pwd; echo ---; ls -la; echo ---; find . -maxdepth 3 -type f -printf '%s\\t%p\\n' 2>/dev/null | head -200",
+                timeout_sec=60,
+            )
+            listing = result["output"]
+        except TaskError as exc:
+            listing = f"(listing failed: {exc})"
+        files = []
+        for line in listing.splitlines():
+            if "\t" in line and line.split("\t", 1)[0].isdigit():
+                files.append(line.split("\t", 1)[1])
+        return {"listing": _clip(listing, 6000), "files": files[:60]}
+
+
+def _clip(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    return text[:head] + "\n... [truncated] ...\n" + text[-head:]
+
+
+def _shell_quote(path: str) -> str:
+    return "'" + path.replace("'", "'\\''") + "'"
+
+
+def to_json(value: dict[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False)[:MAX_TOOL_RESULT_CHARS]
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default

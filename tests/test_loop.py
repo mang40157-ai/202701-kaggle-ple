@@ -1,0 +1,178 @@
+"""Loop tests with a scripted model and an in-memory session.
+
+These run without Docker, without a network and without a paid model, and cover
+the two behaviours Stage 1 depends on: the reflection loop stops at two rounds,
+and a named deliverable is actually written before `done`.
+"""
+
+import json
+import unittest
+
+from harness import solve
+from ple_agent.model import ModelError, Reply, ToolCall
+
+
+class FakeSession:
+    def __init__(self, instruction, workdir="/app"):
+        self.session_id = "test"
+        self.instruction = instruction
+        self.workdir = workdir
+        self.limits = {"agent_timeout_sec": 3600, "exec_timeout_sec": 600, "max_output_bytes": 100000}
+        self.mcp_servers = []
+        self.written = []
+        self.files = {}
+        self.logs = []
+        self.usage = []
+        self.executed = 0
+        self.read_paths = []
+        self.model_calls = 0
+
+    async def log(self, text):
+        self.logs.append(text)
+
+    async def usage(self, model, input_tokens, output_tokens, cache_read_tokens=0):
+        self.model_calls += 1
+        self.usage.append((model, input_tokens, output_tokens))
+
+    async def exec(self, command, timeout_sec=120):
+        self.executed += 1
+        output = f"{self.workdir}\n---\n12\t./design.md\n---\n210\t./design.md\n"
+        return {"exit_code": 0, "output": output, "truncated": False, "timed_out": False}
+
+    async def read_text(self, path, max_bytes=2_000_000):
+        if path not in self.files:
+            raise RuntimeError(f"no such file: {path}")
+        self.read_paths.append(path)
+        return self.files[path]
+
+    async def read_bytes(self, path):
+        text = await self.read_text(path)
+        return {"data": text.encode(), "size": len(text), "truncated": False}
+
+    async def write_text(self, path, text, append=False):
+        self.files[path] = self.files.get(path, "") + text if append else text
+        if path not in self.written:
+            self.written.append(path)
+        return len(text.encode())
+
+    def time_left(self):
+        return 3600.0
+
+    def partial_final_message(self):
+        return "cancelled"
+
+
+class ScriptedModel:
+    def __init__(self, script):
+        self.model = "test-model"
+        self.script = list(script)
+        self.calls = []
+
+    async def chat(self, messages, tools=None, **kwargs):
+        self.calls.append([dict(message) for message in messages])
+        if not self.script:
+            raise AssertionError("the harness called the model more often than the script allows")
+        step = self.script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def write_call(path, content):
+    return ToolCall(
+        id="call_1",
+        name="write_file",
+        arguments=json.dumps({"path": path, "content": content}),
+    )
+
+
+class LoopTest(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_call_then_verified_answer(self):
+        session = FakeSession("Compute the load and write it to /app/out.txt.")
+        model = ScriptedModel([
+            Reply(tool_calls=[write_call("/app/out.txt", "222.4 N")], finish_reason="tool_calls"),
+            Reply(content="Wrote /app/out.txt. The 50 lbf load is 50 lbf = 222.4 N."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("Files written: /app/out.txt", final)
+        self.assertIn("reflection rounds: 0", final)
+        self.assertEqual(session.files["/app/out.txt"], "222.4 N")
+
+    async def test_wrong_equality_triggers_one_reflection(self):
+        session = FakeSession("Report the load.")
+        model = ScriptedModel([
+            Reply(content="The load is 50 lbf = 250 N."),
+            Reply(content="Corrected: 50 lbf = 222.4 N."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("reflection rounds: 1", final)
+        self.assertIn("Verification: verified", final)
+        # the violation was fed back to the model
+        self.assertTrue(any("unit_conversion" in str(message.get("content", "")) for message in model.calls[-1]))
+
+    async def test_same_violation_stops_after_one_round(self):
+        session = FakeSession("Report the load.")
+        model = ScriptedModel([
+            Reply(content="The load is 50 lbf = 250 N."),
+            Reply(content="The load is 50 lbf = 250 N."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("reflection rounds: 1", final)
+        self.assertIn("unresolved_violations", final)
+
+    async def test_reflection_is_capped_at_two(self):
+        session = FakeSession("Report the load.")
+        model = ScriptedModel([
+            Reply(content="The load is 50 lbf = 250 N."),
+            Reply(content="The load is 50 lbf = 251 N."),
+            Reply(content="The load is 50 lbf = 252 N."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("reflection rounds: 2", final)
+        self.assertIn("unresolved_violations", final)
+
+    async def test_named_deliverable_is_written_before_finishing(self):
+        session = FakeSession("Write the report to /app/report.md.")
+        model = ScriptedModel([
+            Reply(content="The analysis is complete."),
+            Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+        ])
+        final = await solve(session, model)
+        self.assertIn("/app/report.md", session.written)
+        self.assertIn("Files written: /app/report.md", final)
+
+    async def test_relative_deliverable_counts_as_written(self):
+        session = FakeSession(
+            "Create a file named `hello.txt` in the current working directory (`/app`) whose entire "
+            "content is the single line:\n\nHELLO\n\nWhen the file exists, reply with the word done and stop."
+        )
+        model = ScriptedModel([
+            Reply(tool_calls=[write_call("/app/hello.txt", "HELLO\n")], finish_reason="tool_calls"),
+            Reply(content="done"),
+        ])
+        final = await solve(session, model)
+        self.assertEqual(session.files["/app/hello.txt"], "HELLO\n")
+        self.assertEqual(len(model.calls), 2, "no extra round: the deliverable already exists")
+        self.assertIn("Files written: /app/hello.txt", final)
+
+    async def test_model_error_ends_with_a_final_message(self):
+        session = FakeSession("Report the load.")
+        model = ScriptedModel([ModelError("model rate limited (429)")])
+        final = await solve(session, model)
+        self.assertIn("Model issue", final)
+        self.assertIn("Verification: model_error", final)
+
+    async def test_unknown_tool_is_reported_back_not_fatal(self):
+        session = FakeSession("Do the task.")
+        model = ScriptedModel([
+            Reply(tool_calls=[ToolCall(id="call_9", name="send_email", arguments="{}")]),
+            Reply(content="Done."),
+        ])
+        final = await solve(session, model)
+        tool_message = [m for m in model.calls[-1] if m.get("role") == "tool"][0]
+        self.assertIn("unknown_tool", tool_message["content"])
+        self.assertIn("Verification: verified", final)
+
+
+if __name__ == "__main__":
+    unittest.main()

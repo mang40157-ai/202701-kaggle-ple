@@ -1,0 +1,22 @@
+# Official kit validation of the entry (2026-12-17, no Docker needed)
+# kit: github.com/google-research/ple @ 5cf736f (cloned --depth 1)
+# command: uv run --project . python -m kit validate /workspace/work/contest/kaggle-ple/repo
+
+ok: ple-verified-harness, google-cloud/gemma-4-26b (Gemma 4 26B A4B); egress none
+exit=0
+
+# command: uv run --project . python -m kit models
+
+google-cloud/gemini-4-argon          Gemini 4 Argon
+google-cloud/gemini-4-carbon         Gemini 4 Carbon
+google-cloud/gemini-4-neon           Gemini 4 Neon
+google-cloud/gemini-4-hydrogen       Gemini 4 Hydrogen
+google-cloud/gemini-3.8-flash        Gemini 3.8 Flash
+google-cloud/gemini-3.1-pro-preview  Gemini 3.1 Pro (preview)
+google-cloud/claude-opus-5-5         Claude Opus 5.5
+google-cloud/gpt-oss-120b            gpt-oss 120B
+google-cloud/glm-5.2                 GLM 5.2
+google-cloud/gemma-4-26b             Gemma 4 26B A4B
+google-cloud/llama-4-maverick        Llama 4 Maverick 17B 128E
+
+For local runs only, on your own key (the competition accepts the google-cloud models above): openai/<model>, anthropic/<model>, gemini/<model>, or openai-compatible/<model> with model_base_url (docs/models.md)

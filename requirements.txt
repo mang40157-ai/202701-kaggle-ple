@@ -1,0 +1,4 @@
+# Installed once at build time into /opt/harness/venv (submission.yaml `install`).
+# Pinned to major versions: the evaluator's build always starts from scratch.
+openai>=2.0,<3
+websockets>=13,<16

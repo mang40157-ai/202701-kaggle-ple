@@ -27,8 +27,34 @@ LICENSE              Apache-2.0
 
 ## Status
 
-Pre-submission: harness and dev-set artifacts are being built from 2026-12-23 to
-2027-01-05. The Kaggle Writeup links to the commit SHA of the submitted entry.
+Phase 1 (2026-12-17): the entry skeleton is in place and passes the official kit's
+`submission.yaml` validation (`uv run python -m kit validate`, exit 0) and 70 local
+unit/smoke tests (`reports/P1-local-tests.log`).
+
+```
+submission.yaml      validated: name, google-cloud/gemma-4-26b, install, serve, env
+serve.py             binds 0.0.0.0:$PORT, one task per WebSocket, always ends with done
+harness.py           5-step loop, deterministic tools first, reflection capped at 2
+ple_agent/           protocol client, model client, unit table, calculator,
+                     reference table, constraint checks, tool catalogue
+tests/               70 tests incl. a WebSocket smoke and a cancel test
+reports/             gate evidence (command, output, exit code)
+```
+
+Next: `kit check` in WSL2 (build, model, listen, smoke, MCP, cancel), the pilot six
+dev tasks, then `artifacts/` from the 29 dev tasks. The MCP client for tasks that
+serve applications is Phase 2 work; `kit check` warns, but does not fail, until then.
+
+## Running the tests (no Docker, no paid model)
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m unittest discover -s tests -t .
+```
+
+The end-to-end test starts `serve.py` as the evaluator does and points
+`OPENAI_BASE_URL` at a local OpenAI-compatible stand-in, so it exercises the real
+WebSocket protocol and the 120-second bind without calling a model.
 
 ## Checks
 

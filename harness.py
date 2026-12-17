@@ -1,0 +1,278 @@
+"""The task loop: deterministic first, model second, reflection at most twice.
+
+One task runs as:
+
+1. survey      - list what the container holds (no model call);
+2. structure   - `parse_input` on the instruction, so quantities, constraint
+                 sentences, citations and deliverable paths are explicit;
+3. work loop   - the model plans and calls tools; every number it reports is
+                 meant to come from `calculate` or `convert_units`, not from
+                 mental arithmetic;
+4. verify      - `check_constraints` scans the draft answer for wrong unit
+                 equalities, contradicted clauses and open force/moment sums;
+5. reflection  - up to two rounds feeding only the violations back; the loop
+                 stops early when a round changes nothing, when the call budget
+                 is spent, or when the task's time is nearly up;
+6. finish      - make sure the deliverables exist, then send `done` with the
+                 final message the grader reads.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+from ple_agent import constraints as constraints_module
+from ple_agent import parse as parse_module
+from ple_agent.model import ModelClient, ModelError, dump_tool_arguments
+from ple_agent.protocol import Cancelled, TaskError
+from ple_agent.tools import TOOL_SCHEMAS, ToolRunner, env_int, to_json
+
+MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 30)
+MAX_REFLECTIONS = env_int("PLE_MAX_REFLECTIONS", 2)
+TIME_RESERVE_SEC = env_int("PLE_TIME_RESERVE_SEC", 150)
+MAX_TOOL_ROUNDS_PER_CALL = 8
+
+SYSTEM_PROMPT = """You are an engineering agent solving one long-horizon task from a benchmark of \
+structural, civil, electrical and mechanical engineering problems. You work inside the task's own \
+container through the tools you are given. There is no web access and no external API: only the \
+task's files, its MCP servers and your own reasoning.
+
+How to work:
+- Read the task and the provided files before computing anything. `parse_input` gives you the \
+quantities, units, constraints, citations and deliverable paths it found.
+- Plan briefly, then work step by step. Use `exec` to inspect and convert files, `read_file` and \
+`write_file` for deliverables.
+- Never do engineering arithmetic in your head. Every number you report must come from \
+`calculate`, and every unit change from `convert_units`. If a tool refuses, fix the input; do not \
+adopt an unverified value.
+- Cite only what you verified with `lookup_reference` against the provided material. If a value is \
+not in the material, say it is unconfirmed instead of inventing a clause, a table value or a page.
+- Check force and moment closure and the sign convention before you finalize: pass the sums to \
+`check_constraints` with `equilibrium`.
+- Write every deliverable as a real file at the path the task names, in a format the grader can \
+read (plain text, CSV, JSON, YAML, DOCX, XLSX, PPTX, PDF). Relative paths resolve against the \
+task workdir.
+- Finish with a short summary: what you produced, where each file is, which values you verified, \
+and what remains uncertain. The grader reads that summary together with your files.
+
+Do not hard-code answers and do not read your own artifacts: the entry is re-run and re-graded \
+from scratch."""
+
+
+def _user_prompt(session, survey: dict, parsed: dict) -> str:
+    limits = session.limits or {}
+    budget = limits.get("agent_timeout_sec")
+    budget_text = f"{int(budget)} seconds of task time" if isinstance(budget, (int, float)) else "no fixed limit"
+    return (
+        f"Task instruction:\n{session.instruction.strip()}\n\n"
+        f"Workdir: {session.workdir}\n"
+        f"Time budget: {budget_text}\n"
+        f"MCP servers: {json.dumps(session.mcp_servers, ensure_ascii=False) if session.mcp_servers else 'none'}\n\n"
+        f"Initial listing:\n{survey['listing']}\n\n"
+        f"Structured reading of the instruction (deterministic):\n"
+        f"{json.dumps({k: parsed[k] for k in ('quantities', 'unrecognized_units', 'constraints', 'citations', 'deliverables', 'missing')}, ensure_ascii=False)[:6000]}\n\n"
+        "Start by inspecting the files the task provides, then plan and execute. "
+        "Write the deliverables to their paths before you finish."
+    )
+
+
+async def solve(session, model: ModelClient | None = None) -> str:
+    """Runs one task and returns the final message to send with `done`."""
+    client = model or ModelClient(session)
+    tools = ToolRunner(session)
+    await session.log(f"harness start: session={session.session_id or 'unknown'} workdir={session.workdir}")
+
+    survey = await tools.survey()
+    parsed = parse_module.parse_input(session.instruction)
+    tools.default_paths = _document_candidates(survey["files"], parsed["deliverables"])
+
+    messages: list[dict] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": _user_prompt(session, survey, parsed)},
+    ]
+
+    model_calls = 0
+    reflections = 0
+    last_violation_signature = ""
+    draft = ""
+    stop_reason = "budget"
+    last_error = ""
+
+    while model_calls < MAX_MODEL_CALLS:
+        if _out_of_time(session):
+            stop_reason = "time"
+            break
+        try:
+            reply = await client.chat(messages, TOOL_SCHEMAS)
+        except Cancelled:
+            raise
+        except ModelError as exc:
+            last_error = str(exc)
+            await session.log(f"model call failed after retries: {exc}")
+            stop_reason = "model_error"
+            break
+        model_calls += 1
+        await _report_usage(session, client.model, reply)
+
+        if reply.tool_calls:
+            messages.append(reply.as_assistant_message())
+            rounds = 0
+            for call in reply.tool_calls:
+                if rounds >= MAX_TOOL_ROUNDS_PER_CALL:
+                    break
+                rounds += 1
+                arguments, error = dump_tool_arguments(call.arguments)
+                if error:
+                    result = {"ok": False, "error": "bad_arguments", "message": error}
+                else:
+                    result = await tools.run(call.name, arguments)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": to_json(result),
+                })
+            continue
+
+        draft = (reply.content or "").strip()
+        if not draft:
+            messages.append({"role": "user", "content": "Your last message was empty. Either call a tool or write the final answer."})
+            continue
+
+        verdict = constraints_module.check_constraints(text=draft)
+        signature = constraints_module.violation_signature(verdict)
+        if verdict["violations"] and reflections < MAX_REFLECTIONS and signature != last_violation_signature:
+            reflections += 1
+            last_violation_signature = signature
+            messages.append({"role": "assistant", "content": draft})
+            messages.append({"role": "user", "content": _reflection_prompt(verdict)})
+            continue
+
+        if verdict["violations"]:
+            stop_reason = "unresolved_violations"
+        else:
+            stop_reason = "verified"
+        break
+
+    if not draft and stop_reason != "model_error":
+        draft = await _ask_for_summary(client, messages, session)
+
+    draft = await _ensure_deliverables(client, messages, tools, session, parsed, draft, model_calls)
+    return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error)
+
+
+def _out_of_time(session) -> bool:
+    left = session.time_left()
+    return left is not None and left < TIME_RESERVE_SEC
+
+
+def _reflection_prompt(verdict: dict) -> str:
+    lines = ["Deterministic checks rejected part of your draft answer. Fix exactly these and return the corrected work:"]
+    for violation in verdict["violations"][:8]:
+        lines.append(f"- [{violation.get('kind')}] {violation.get('detail', '')}")
+    lines.append(
+        "Use convert_units and calculate to recompute every number you restate, use lookup_reference for "
+        "any cited clause, and re-run check_constraints on the corrected text before you answer. "
+        "If a violation is in a file you wrote, correct the file too."
+    )
+    return "\n".join(lines)
+
+
+async def _report_usage(session, model: str, reply) -> None:
+    try:
+        await session.usage(model, reply.input_tokens, reply.output_tokens, reply.cache_read_tokens)
+    except Cancelled:
+        raise
+    except Exception:
+        pass
+
+
+async def _ask_for_summary(client: ModelClient, messages: list[dict], session) -> str:
+    """When the loop ends without a final text, ask for one short summary."""
+    if _out_of_time(session):
+        return ""
+    messages.append({
+        "role": "user",
+        "content": "Stop working and answer with one short summary: what you produced, where the files are, "
+                   "which values you verified, and what remains uncertain.",
+    })
+    try:
+        reply = await client.chat(messages)
+    except (ModelError, Cancelled):
+        return ""
+    await _report_usage(session, client.model, reply)
+    return (reply.content or "").strip()
+
+
+async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools: ToolRunner, session,
+                               parsed: dict, answer: str, model_calls: int) -> str:
+    """One forced round when a named deliverable was never written."""
+    missing = [path for path in parsed["deliverables"] if not _is_written(session, path)]
+    if not missing or _out_of_time(session) or model_calls >= MAX_MODEL_CALLS:
+        return answer
+    messages.append({"role": "assistant", "content": answer or "(no answer yet)"})
+    messages.append({
+        "role": "user",
+        "content": (
+            "The task names these deliverables that do not exist yet: "
+            + ", ".join(missing[:5])
+            + ". Write them now with write_file, then reply with a one-paragraph summary."
+        ),
+    })
+    try:
+        reply = await client.chat(messages, TOOL_SCHEMAS)
+    except (ModelError, Cancelled):
+        return answer
+    await _report_usage(session, client.model, reply)
+    for call in reply.tool_calls:
+        if call.name != "write_file":
+            continue
+        arguments, error = dump_tool_arguments(call.arguments)
+        if error:
+            continue
+        await tools.run(call.name, arguments)
+    summary = (reply.content or "").strip()
+    if summary and not reply.tool_calls:
+        return summary
+    return answer or summary
+
+
+def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_reason: str,
+                   reflections: int, model_calls: int, last_error: str) -> str:
+    files = ", ".join(session.written) if session.written else "none"
+    parts = [answer.strip() or "(the agent produced no written answer)"]
+    parts.append("")
+    parts.append(f"Files written: {files}")
+    parts.append(f"Verification: {stop_reason}; reflection rounds: {reflections}; model calls: {model_calls}.")
+    if parsed["missing"]["no_named_deliverable_path"] and not session.written:
+        parts.append("Note: the task did not name a deliverable path and no file was written.")
+    if tools.errors:
+        unique = list(dict.fromkeys(tools.errors))[:5]
+        parts.append("Tool issues: " + "; ".join(unique))
+    if last_error:
+        parts.append(f"Model issue: {last_error}")
+    return "\n".join(parts)[:100_000]
+
+
+def _is_written(session, path: str) -> bool:
+    if path in session.written:
+        return True
+    if path.startswith("/"):
+        return False
+    return any(written.endswith("/" + path) or written == path for written in session.written)
+
+
+def _document_candidates(files: list[str], deliverables: list[str]) -> list[str]:
+    """Files worth searching for citations: text-like inputs, not the deliverables."""
+    wanted = (".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".xml", ".html")
+    candidates = []
+    for path in files:
+        lowered = path.lower()
+        if lowered.startswith("./"):
+            path = path[2:]
+            lowered = path.lower()
+        if path in deliverables:
+            continue
+        if lowered.endswith(wanted) and os.path.basename(lowered) not in {"submission.yaml"}:
+            candidates.append(path)
+    return candidates[:20]

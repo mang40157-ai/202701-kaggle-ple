@@ -1,0 +1,10 @@
+name: ple-verified-harness
+model_api: google-cloud/gemma-4-26b
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  LOG_LEVEL: "info"
+  PLE_MAX_MODEL_CALLS: "30"
+  PLE_MAX_REFLECTIONS: "2"
