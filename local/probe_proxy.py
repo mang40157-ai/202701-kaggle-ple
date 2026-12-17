@@ -44,7 +44,9 @@ def settings() -> dict[str, str]:
 
 
 def ask(values: dict[str, str], body: dict) -> tuple[bool, str]:
-    url = values["MODEL_PROXY_URL"].rstrip("/") + "/chat/completions"
+    # the kit normalizes the base to end in /v1 (kit/models.py openai_base)
+    base = values["MODEL_PROXY_URL"].rstrip("/")
+    url = (base if base.endswith("/v1") else base + "/v1") + "/chat/completions"
     request = urllib.request.Request(
         url,
         json.dumps(body).encode(),
