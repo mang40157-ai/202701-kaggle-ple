@@ -11,6 +11,7 @@ Usage, from the repository root:
 
     python3 local/setup_local_proxy.py              # ollama gemma4:26b
     python3 local/setup_local_proxy.py gemma4:e4b   # light model for a first pass
+    python3 local/setup_local_proxy.py gemma4:26b 4001   # a second proxy, if one already listens on 4000
 
 Safe to run again: an existing key is reused, so a proxy that is already
 running keeps accepting the same key.
@@ -25,6 +26,7 @@ HERE = pathlib.Path(__file__).resolve().parent      # <repo>/local
 REPO = HERE.parent
 ROOT = REPO.parent                                  # the competition folder
 TAG = sys.argv[1] if len(sys.argv) > 1 else "gemma4:26b"
+PORT = sys.argv[2] if len(sys.argv) > 2 else "4000"
 
 if not re.fullmatch(r"[A-Za-z0-9._:-]+", TAG):
     raise SystemExit(f"not an ollama tag: {TAG}")
@@ -58,7 +60,7 @@ run.mkdir(exist_ok=True)
     encoding="utf-8",
 )
 env_path.write_text(
-    "MODEL_PROXY_URL=http://localhost:4000\n"
+    f"MODEL_PROXY_URL=http://localhost:{PORT}\n"
     f"MODEL_PROXY_KEY={key}\n",
     encoding="utf-8",
 )
