@@ -18,10 +18,11 @@ structural, civil, electrical and mechanical engineering).
 submission.yaml      how to install and start the harness, and which model it calls
 serve.py             the harness (WebSocket server on $PORT)
 harness.py           task loop: protocol client, verification loop, tool use
-artifacts/           dev-set output exported by `eval/run.py` (unpacked directory)
-verify/              repository checks (repo layout, writeup length and figures)
+tests/               local unit, loop, WebSocket smoke and cancel tests
+artifacts/           dev-set output exported by `eval/run.py` (from 2026-12-26)
+verify/              repository checks (planned with the first artifacts)
 reports/             gate evidence: command, full output, exit code
-docs/writeup.md      the Kaggle Writeup text (<= 2,000 words, 3 figures)
+docs/writeup.md      the Kaggle Writeup text (<= 2,000 words, 3 figures; planned)
 LICENSE              Apache-2.0
 ```
 
