@@ -42,9 +42,14 @@ tests/               86 tests incl. a WebSocket smoke and a cancel test
 reports/             gate evidence (command, output, exit code)
 ```
 
-Next: `kit check` in WSL2 (build, model, listen, smoke, MCP, cancel), the pilot six
-dev tasks, then `artifacts/` from the 29 dev tasks. The MCP client for tasks that
-serve applications is Phase 2 work; `kit check` warns, but does not fail, until then.
+The full `kit check` now runs on the home PC at $0 (`reports/P2-kit-check-local-20261217.md`):
+build, model, listen, smoke and cancel pass against a local `gemma4:26b` behind
+`local/ollama_proxy.py`; only `mcp` (no MCP client yet, Phase 2) and `artifacts`
+(nothing produced until the dev-set run) warn.
+
+Next: the pilot six dev tasks, then `artifacts/` from the 29 dev tasks, and the MCP
+client for tasks that serve applications; `kit check` warns, but does not fail, until
+the MCP client lands.
 
 ## Running the tests (no Docker, no paid model)
 
