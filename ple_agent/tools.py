@@ -20,6 +20,7 @@ from typing import Any
 
 from . import calc as calculate_module
 from . import constraints as constraints_module
+from . import guard
 from . import parse as parse_module
 from . import reference as reference_module
 from . import units as unit_table
@@ -225,7 +226,7 @@ class ToolRunner:
             result = await handler(arguments or {})
         except Cancelled:
             raise
-        except (TaskError, unit_table.UnitError, calculate_module.CalcError) as exc:
+        except (TaskError, unit_table.UnitError, calculate_module.CalcError, guard.GuardError) as exc:
             message = getattr(exc, "message", str(exc))
             self.errors.append(f"{name}: {message}")
             payload = exc.as_dict() if hasattr(exc, "as_dict") else {"ok": False, "error": type(exc).__name__}
@@ -241,17 +242,38 @@ class ToolRunner:
         command = str(args.get("command") or "").strip()
         if not command:
             return {"ok": False, "error": "empty_command", "message": "command is required"}
+        guard.check_command(command)
         timeout = int(args.get("timeout_sec") or 120)
         result = await self.session.exec(command, timeout_sec=timeout)
-        return {"ok": result["exit_code"] == 0, **result}
+        output = result["output"]
+        clipped = len(output) > MAX_TOOL_RESULT_CHARS
+        if clipped:
+            output = _clip(output, MAX_TOOL_RESULT_CHARS - 1000)
+        payload = {"ok": result["exit_code"] == 0, **{**result, "output": output}}
+        if clipped or result["truncated"]:
+            payload["output_truncated"] = True
+            payload["note"] = (
+                "output was cut for length; do not re-run the same command. Narrow it (grep, head, "
+                "a specific path) or write the full output to a file and read that file."
+            )
+        return payload
 
     async def _tool_read_file(self, args: dict[str, Any]) -> dict[str, Any]:
         path = str(args.get("path") or "").strip()
         if not path:
             return {"ok": False, "error": "missing_path", "message": "path is required"}
+        guard.check_path(path, self.session.workdir, tool="read_file")
         max_bytes = int(args.get("max_bytes") or 2_000_000)
         text = await self.session.read_text(path, max_bytes=max_bytes)
-        return {"ok": True, "path": path, "bytes": len(text.encode()), "content": _clip(text)}
+        payload = {"ok": True, "path": path, "bytes": len(text.encode())}
+        if len(text) > MAX_TOOL_RESULT_CHARS:
+            payload["output_truncated"] = True
+            payload["note"] = (
+                "file is longer than one tool result: read it in parts with exec (sed -n '1,200p', "
+                "or grep for the section you need) rather than asking for it whole again."
+            )
+        payload["content"] = _clip(text, MAX_TOOL_RESULT_CHARS - 1000)
+        return payload
 
     async def _tool_write_file(self, args: dict[str, Any]) -> dict[str, Any]:
         path = str(args.get("path") or "").strip()
@@ -260,11 +282,13 @@ class ToolRunner:
         content = args.get("content")
         if content is None:
             return {"ok": False, "error": "missing_content", "message": "content is required (send an empty string for an empty file)"}
+        guard.check_path(path, self.session.workdir, tool="write_file")
         size = await self.session.write_text(path, str(content), append=bool(args.get("append")))
         return {"ok": True, "path": path, "bytes": size}
 
     async def _tool_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
         path = str(args.get("path") or self.session.workdir or ".")
+        guard.check_path(path, self.session.workdir, tool="list_files")
         depth = max(1, min(int(args.get("depth") or 2), 4))
         command = (
             f"find {_shell_quote(path)} -maxdepth {depth} \\( -type f -o -type l \\) "
@@ -277,6 +301,7 @@ class ToolRunner:
         text = args.get("text")
         path = str(args.get("path") or "").strip()
         if not text and path:
+            guard.check_path(path, self.session.workdir, tool="parse_input")
             text = await self.session.read_text(path)
         if not text:
             text = self.session.instruction
@@ -316,8 +341,9 @@ class ToolRunner:
         searched: list[str] = []
         for path in list(paths)[:MAX_LOOKUP_FILES]:
             try:
+                guard.check_path(str(path), self.session.workdir, tool="lookup_reference")
                 text = await self.session.read_text(str(path), max_bytes=MAX_LOOKUP_BYTES)
-            except (TaskError, Cancelled):
+            except (TaskError, Cancelled, guard.GuardError):
                 continue
             searched.append(str(path))
             hits.extend(reference_module.search_text(text, query, path=str(path), limit=3))
@@ -368,7 +394,12 @@ def _shell_quote(path: str) -> str:
 
 
 def to_json(value: dict[str, Any]) -> str:
-    return json.dumps(value, ensure_ascii=False)[:MAX_TOOL_RESULT_CHARS]
+    text = json.dumps(value, ensure_ascii=False)
+    if len(text) <= MAX_TOOL_RESULT_CHARS:
+        return text
+    # keep both ends: the newest numbers usually sit at the start, the flags at the end
+    head = MAX_TOOL_RESULT_CHARS - 2000
+    return text[:head] + " ... [json truncated] ... " + text[-2000:]
 
 
 def env_int(name: str, default: int) -> int:

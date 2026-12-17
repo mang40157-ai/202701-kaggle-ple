@@ -32,6 +32,13 @@ _CITATION_CONTEXT_RE = re.compile(
 _RELATIONS = ("<=", ">=", "==", "<", ">", "≤", "≥")
 _RELATION_MAP = {"<=": "<=", "≤": "<=", ">=": ">=", "≥": ">=", "==": "==", "<": "<", ">": ">"}
 
+# Violation kinds the harness may act on without a doubt. `unit_dimension` and
+# `specification` findings are reported but never block: a line can put two
+# different quantities next to one `=` legitimately ("L = 6 m, E = 200 GPa"),
+# and a seed-table entry can be out of date. Blocking on those would make a
+# small model rewrite a correct answer.
+STRICT_KINDS = frozenset({"unit_conversion", "equilibrium", "constraint"})
+
 
 def _tokens(text: str) -> list[dict]:
     found = []
@@ -67,9 +74,33 @@ def _same_line(text: str, left: int, right: int) -> bool:
     return "\n" not in text[left:right]
 
 
-def _unit_equalities(text: str, tolerance: float) -> tuple[list[dict], int]:
+def _normalise(text: str) -> str:
+    """Unifies the minus signs and the approximation sign documents use."""
+    return (text.replace("\u2212", "-").replace("\u2013", "-")
+                .replace("\u2248", "=").replace("\uff1d", "="))
+
+
+def _segment_start(text: str, position: int) -> int:
+    start = 0
+    for delimiter in (",", ";", "(", "\n"):
+        index = text.rfind(delimiter, 0, position)
+        if index >= 0:
+            start = max(start, index + 1)
+    return start
+
+
+def _unit_equalities(text: str, tolerance: float) -> tuple[list[dict], list[dict], int]:
+    """Checks `A unit = B unit` statements whose two sides stand alone.
+
+    A statement is checked only when the left value is the only number in its
+    segment and nothing but spaces sits between each value and the `=`. That
+    keeps `w = 6 kN/m, M = wL^2/8 = 27 kN*m` and `ΣF = -5 kN + 5 kN = 0 N` out of
+    the check, while `50 lbf = 250 N` still fails.
+    """
+    text = _normalise(text)
     tokens = _tokens(text)
     violations: list[dict] = []
+    unverified: list[dict] = []
     checked = 0
     for sign in _EQUALS_RE.finditer(text):
         left = next((t for t in reversed(tokens) if t["end"] <= sign.start()), None)
@@ -78,16 +109,17 @@ def _unit_equalities(text: str, tolerance: float) -> tuple[list[dict], int]:
             continue
         if not _same_line(text, left["end"], right["start"]):
             continue
-        if not _same_line(text, left["end"], sign.start()):
+        if text[left["end"]:sign.start()].strip() or text[sign.end():right["start"]].strip():
+            continue
+        if any(ch.isdigit() for ch in text[_segment_start(text, left["start"]):left["start"]]):
             continue
         try:
             converted = unit_table.convert(left["value"], left["unit"], right["unit"])
         except unit_table.UnitError as exc:
             if exc.code == "dimension_mismatch":
-                checked += 1
-                violations.append({
+                unverified.append({
                     "kind": "unit_dimension",
-                    "detail": f"{left['text']} = {right['text']}: the two sides measure different quantities",
+                    "detail": f"{left['text']} and {right['text']} measure different quantities",
                     "left": {"value": left["value"], "unit": left["unit"]},
                     "right": {"value": right["value"], "unit": right["unit"]},
                 })
@@ -105,7 +137,7 @@ def _unit_equalities(text: str, tolerance: float) -> tuple[list[dict], int]:
                 "expected": converted["value"],
                 "stated": right["value"],
             })
-    return violations, checked
+    return violations, unverified, checked
 
 
 def _citation_checks(text: str) -> tuple[list[dict], list[dict], int]:
@@ -213,9 +245,14 @@ def _equilibrium_checks(equilibrium: dict | None) -> tuple[list[dict], int]:
 
 
 def check_constraints(text: str = "", checks: list[dict] | None = None, equilibrium: dict | None = None,
-                      tolerance: float = 5e-3) -> dict:
-    """Runs every deterministic check and returns violations and open items."""
-    unit_violations, unit_checked = _unit_equalities(text or "", tolerance)
+                      tolerance: float = 5e-3, text_tolerance: float = 2e-2) -> dict:
+    """Runs every deterministic check and returns violations and open items.
+
+    `tolerance` applies to explicit comparisons the model asked for;
+    `text_tolerance` is looser because a written statement is often rounded
+    ("1 in = 25 mm" is 1.6% off and is not an error).
+    """
+    unit_violations, unit_unverified, unit_checked = _unit_equalities(text or "", text_tolerance)
     citation_violations, unverified, citation_checked = _citation_checks(text or "")
     explicit_violations, explicit_unverified, explicit_checked = _explicit_checks(checks, tolerance)
     equilibrium_violations, equilibrium_checked = _equilibrium_checks(equilibrium)
@@ -224,7 +261,8 @@ def check_constraints(text: str = "", checks: list[dict] | None = None, equilibr
     return {
         "ok": not violations,
         "violations": violations,
-        "unverified": unverified + explicit_unverified,
+        "blocking": [v for v in violations if v.get("kind") in STRICT_KINDS],
+        "unverified": unit_unverified + unverified + explicit_unverified,
         "checked": {
             "unit_equalities": unit_checked,
             "citations": citation_checked,
@@ -234,7 +272,8 @@ def check_constraints(text: str = "", checks: list[dict] | None = None, equilibr
     }
 
 
-def violation_signature(result: dict) -> str:
+def violation_signature(result: dict, blocking_only: bool = True) -> str:
     """Stable key used to notice that a reflection round changed nothing."""
-    parts = sorted(f"{v.get('kind')}:{v.get('detail', '')[:80]}" for v in result.get("violations", []))
+    items = result.get("blocking", []) if blocking_only else result.get("violations", [])
+    parts = sorted(f"{v.get('kind')}:{v.get('detail', '')[:80]}" for v in items)
     return "|".join(parts)

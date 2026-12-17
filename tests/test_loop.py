@@ -10,6 +10,7 @@ import unittest
 
 from harness import solve
 from ple_agent.model import ModelError, Reply, ToolCall
+from ple_agent.tools import MAX_TOOL_RESULT_CHARS
 
 
 class FakeSession:
@@ -123,13 +124,24 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
     async def test_reflection_is_capped_at_two(self):
         session = FakeSession("Report the load.")
         model = ScriptedModel([
+            Reply(content="50 lbf = 250 N;\n12 in = 1 m."),
             Reply(content="The load is 50 lbf = 250 N."),
-            Reply(content="The load is 50 lbf = 251 N."),
-            Reply(content="The load is 50 lbf = 252 N."),
+            Reply(content="The load is 50 lbf = 260 N."),
         ])
         final = await solve(session, model)
         self.assertIn("reflection rounds: 2", final)
         self.assertIn("unresolved_violations", final)
+        self.assertEqual(len(model.calls), 3)
+
+    async def test_reflection_stops_when_the_draft_gets_worse(self):
+        session = FakeSession("Report the load.")
+        model = ScriptedModel([
+            Reply(content="The load is 50 lbf = 250 N."),
+            Reply(content="50 lbf = 250 N;\n12 in = 1 m."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("reflection rounds: 1", final)
+        self.assertIn("reflection_no_progress", final)
 
     async def test_named_deliverable_is_written_before_finishing(self):
         session = FakeSession("Write the report to /app/report.md.")
@@ -161,6 +173,22 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         final = await solve(session, model)
         self.assertIn("Model issue", final)
         self.assertIn("Verification: model_error", final)
+
+    async def test_long_tool_output_is_marked_as_truncated(self):
+        session = FakeSession("Inspect the logs.")
+        long_output = "x" * (MAX_TOOL_RESULT_CHARS + 500)
+
+        async def noisy_exec(command, timeout_sec=120):
+            return {"exit_code": 0, "output": long_output, "truncated": False, "timed_out": False}
+
+        session.exec = noisy_exec
+        model = ScriptedModel([
+            Reply(tool_calls=[ToolCall(id="call_1", name="exec", arguments=json.dumps({"command": "cat big.log"}))]),
+            Reply(content="Done."),
+        ])
+        await solve(session, model)
+        tool_message = [m for m in model.calls[-1] if m.get("role") == "tool"][0]
+        self.assertIn("output_truncated", tool_message["content"])
 
     async def test_unknown_tool_is_reported_back_not_fatal(self):
         session = FakeSession("Do the task.")

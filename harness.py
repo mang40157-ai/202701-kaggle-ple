@@ -53,6 +53,9 @@ not in the material, say it is unconfirmed instead of inventing a clause, a tabl
 - Write every deliverable as a real file at the path the task names, in a format the grader can \
 read (plain text, CSV, JSON, YAML, DOCX, XLSX, PPTX, PDF). Relative paths resolve against the \
 task workdir.
+- Do not repeat a listing, a search or a command you already ran: reuse what the earlier result showed. \
+If a tool result says it was truncated, narrow the next call (grep, head, a specific path) instead of \
+re-running it whole.
 - Finish with a short summary: what you produced, where each file is, which values you verified, \
 and what remains uncertain. The grader reads that summary together with your files.
 
@@ -95,6 +98,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     model_calls = 0
     reflections = 0
     last_violation_signature = ""
+    previous_verdict: dict | None = None
     draft = ""
     stop_reason = "budget"
     last_error = ""
@@ -140,15 +144,21 @@ async def solve(session, model: ModelClient | None = None) -> str:
             continue
 
         verdict = constraints_module.check_constraints(text=draft)
+        blocking = verdict.get("blocking", [])
         signature = constraints_module.violation_signature(verdict)
-        if verdict["violations"] and reflections < MAX_REFLECTIONS and signature != last_violation_signature:
+        if blocking and reflections < MAX_REFLECTIONS and signature != last_violation_signature:
+            if previous_verdict is not None and not _improved(previous_verdict, verdict):
+                # a round that adds violations, or removes none, is not progress
+                stop_reason = "reflection_no_progress"
+                break
             reflections += 1
             last_violation_signature = signature
+            previous_verdict = verdict
             messages.append({"role": "assistant", "content": draft})
             messages.append({"role": "user", "content": _reflection_prompt(verdict)})
             continue
 
-        if verdict["violations"]:
+        if blocking:
             stop_reason = "unresolved_violations"
         else:
             stop_reason = "verified"
@@ -166,9 +176,19 @@ def _out_of_time(session) -> bool:
     return left is not None and left < TIME_RESERVE_SEC
 
 
+def _improved(previous: dict, current: dict) -> bool:
+    """True when the new draft has fewer blocking violations and no new kind."""
+    before = previous.get("blocking", [])
+    after = current.get("blocking", [])
+    if len(after) >= len(before):
+        return False
+    new_kinds = {v.get("kind") for v in after} - {v.get("kind") for v in before}
+    return not new_kinds
+
+
 def _reflection_prompt(verdict: dict) -> str:
     lines = ["Deterministic checks rejected part of your draft answer. Fix exactly these and return the corrected work:"]
-    for violation in verdict["violations"][:8]:
+    for violation in verdict.get("blocking", [])[:8]:
         lines.append(f"- [{violation.get('kind')}] {violation.get('detail', '')}")
     lines.append(
         "Use convert_units and calculate to recompute every number you restate, use lookup_reference for "
@@ -243,6 +263,9 @@ def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_r
     parts = [answer.strip() or "(the agent produced no written answer)"]
     parts.append("")
     parts.append(f"Files written: {files}")
+    missing = [path for path in parsed["deliverables"] if not _is_written(session, path)]
+    if missing:
+        parts.append("Deliverables not written: " + ", ".join(missing[:5]))
     parts.append(f"Verification: {stop_reason}; reflection rounds: {reflections}; model calls: {model_calls}.")
     if parsed["missing"]["no_named_deliverable_path"] and not session.written:
         parts.append("Note: the task did not name a deliverable path and no file was written.")

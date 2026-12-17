@@ -20,10 +20,11 @@ class UnitEqualityTest(unittest.TestCase):
         self.assertEqual(result["violations"][0]["kind"], "unit_conversion")
         self.assertAlmostEqual(result["violations"][0]["expected"], 222.411080763025)
 
-    def test_dimension_mismatch_fails(self):
+    def test_dimension_mismatch_is_reported_but_does_not_block(self):
         result = constraints.check_constraints(text="The stress is 20 kN = 20 kPa.")
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["violations"][0]["kind"], "unit_dimension")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["blocking"])
+        self.assertEqual(result["unverified"][0]["kind"], "unit_dimension")
 
     def test_metric_conversion_passes(self):
         result = constraints.check_constraints(text="Depth 300 mm = 0.3 m.")
@@ -93,6 +94,35 @@ class ExplicitCheckTest(unittest.TestCase):
         }]
         result = constraints.check_constraints(checks=checks)
         self.assertFalse(result["ok"])  # 0.6 in = 15.24 mm > 12 mm
+
+
+class RegressionTextShapes(unittest.TestCase):
+    """Shapes a reviewer named as likely false positives (2026-12-17).
+
+    A detector that blocks a correct draft makes a small model rewrite a right
+    answer, so these must stay quiet.
+    """
+
+    def _blocking(self, text):
+        return constraints.check_constraints(text=text)["blocking"]
+
+    def test_two_variables_on_one_line(self):
+        self.assertFalse(self._blocking("Span L = 6 m, E = 200 GPa."))
+
+    def test_expression_chain(self):
+        self.assertFalse(self._blocking("w = 6 kN/m, M = wL\u00b2/8 = 27 kN\u00b7m."))
+
+    def test_rounded_inch_to_millimetre(self):
+        self.assertFalse(self._blocking("1 in = 25 mm"))
+
+    def test_rounded_metre_to_foot(self):
+        self.assertFalse(self._blocking("1 m = 3.28 ft"))
+
+    def test_sum_expression_with_unicode_minus(self):
+        self.assertFalse(self._blocking("\u22125 kN + 5 kN = 0 N"))
+
+    def test_wrong_metre_to_foot_still_fails(self):
+        self.assertTrue(self._blocking("3 m = 12 ft"))
 
 
 class SignatureTest(unittest.TestCase):

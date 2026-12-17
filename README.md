@@ -28,7 +28,7 @@ LICENSE              Apache-2.0
 ## Status
 
 Phase 1 (2026-12-17): the entry skeleton is in place and passes the official kit's
-`submission.yaml` validation (`uv run python -m kit validate`, exit 0) and 70 local
+`submission.yaml` validation (`uv run python -m kit validate`, exit 0) and 86 local
 unit/smoke tests (`reports/P1-local-tests.log`).
 
 ```
@@ -37,7 +37,7 @@ serve.py             binds 0.0.0.0:$PORT, one task per WebSocket, always ends wi
 harness.py           5-step loop, deterministic tools first, reflection capped at 2
 ple_agent/           protocol client, model client, unit table, calculator,
                      reference table, constraint checks, tool catalogue
-tests/               70 tests incl. a WebSocket smoke and a cancel test
+tests/               86 tests incl. a WebSocket smoke and a cancel test
 reports/             gate evidence (command, output, exit code)
 ```
 

@@ -1,7 +1,7 @@
 # Phase 1 - local test run (2026-12-17)
 # command: python -m unittest discover -s tests -t .
 # Python 3.12.16 / openai 2.54.0 / websockets 15.0.1
-# run at 2026-12-17 20:13:32 KST
+# run at 2026-12-17 20:17:23 KST
 
 test_code_execution_is_refused (tests.test_calc.CalculateTest.test_code_execution_is_refused) ... ok
 test_digits_rounding (tests.test_calc.CalculateTest.test_digits_rounding) ... ok
@@ -22,16 +22,32 @@ test_open_system_fails (tests.test_constraints.EquilibriumTest.test_open_system_
 test_allowable_stress_check (tests.test_constraints.ExplicitCheckTest.test_allowable_stress_check) ... ok
 test_check_with_mixed_units (tests.test_constraints.ExplicitCheckTest.test_check_with_mixed_units) ... ok
 test_check_with_mixed_units_fails_when_over (tests.test_constraints.ExplicitCheckTest.test_check_with_mixed_units_fails_when_over) ... ok
+test_expression_chain (tests.test_constraints.RegressionTextShapes.test_expression_chain) ... ok
+test_rounded_inch_to_millimetre (tests.test_constraints.RegressionTextShapes.test_rounded_inch_to_millimetre) ... ok
+test_rounded_metre_to_foot (tests.test_constraints.RegressionTextShapes.test_rounded_metre_to_foot) ... ok
+test_sum_expression_with_unicode_minus (tests.test_constraints.RegressionTextShapes.test_sum_expression_with_unicode_minus) ... ok
+test_two_variables_on_one_line (tests.test_constraints.RegressionTextShapes.test_two_variables_on_one_line) ... ok
+test_wrong_metre_to_foot_still_fails (tests.test_constraints.RegressionTextShapes.test_wrong_metre_to_foot_still_fails) ... ok
 test_signature_is_stable_for_the_same_violation (tests.test_constraints.SignatureTest.test_signature_is_stable_for_the_same_violation) ... ok
 test_absurd_conversion_fails (tests.test_constraints.UnitEqualityTest.test_absurd_conversion_fails) ... ok
 test_correct_conversion_passes (tests.test_constraints.UnitEqualityTest.test_correct_conversion_passes) ... ok
-test_dimension_mismatch_fails (tests.test_constraints.UnitEqualityTest.test_dimension_mismatch_fails) ... ok
+test_dimension_mismatch_is_reported_but_does_not_block (tests.test_constraints.UnitEqualityTest.test_dimension_mismatch_is_reported_but_does_not_block) ... ok
 test_metric_conversion_passes (tests.test_constraints.UnitEqualityTest.test_metric_conversion_passes) ... ok
 test_rounded_conversion_passes (tests.test_constraints.UnitEqualityTest.test_rounded_conversion_passes) ... ok
 test_wrong_conversion_fails (tests.test_constraints.UnitEqualityTest.test_wrong_conversion_fails) ... ok
+test_command_naming_the_harness_tree_is_blocked (tests.test_guard.CommandGuardTest.test_command_naming_the_harness_tree_is_blocked) ... ok
+test_local_repository_path_is_blocked (tests.test_guard.CommandGuardTest.test_local_repository_path_is_blocked) ... ok
+test_ordinary_task_commands_are_allowed (tests.test_guard.CommandGuardTest.test_ordinary_task_commands_are_allowed) ... ok
+test_evaluation_harness_root_is_blocked (tests.test_guard.PathGuardTest.test_evaluation_harness_root_is_blocked) ... ok
+test_guard_error_serialises (tests.test_guard.PathGuardTest.test_guard_error_serialises) ... ok
+test_local_repository_root_is_blocked (tests.test_guard.PathGuardTest.test_local_repository_root_is_blocked) ... ok
+test_relative_escape_from_workdir_is_blocked (tests.test_guard.PathGuardTest.test_relative_escape_from_workdir_is_blocked) ... ok
+test_task_workdir_is_allowed_even_with_an_artifacts_folder (tests.test_guard.PathGuardTest.test_task_workdir_is_allowed_even_with_an_artifacts_folder) ... ok
+test_long_tool_output_is_marked_as_truncated (tests.test_loop.LoopTest.test_long_tool_output_is_marked_as_truncated) ... ok
 test_model_error_ends_with_a_final_message (tests.test_loop.LoopTest.test_model_error_ends_with_a_final_message) ... ok
 test_named_deliverable_is_written_before_finishing (tests.test_loop.LoopTest.test_named_deliverable_is_written_before_finishing) ... ok
 test_reflection_is_capped_at_two (tests.test_loop.LoopTest.test_reflection_is_capped_at_two) ... ok
+test_reflection_stops_when_the_draft_gets_worse (tests.test_loop.LoopTest.test_reflection_stops_when_the_draft_gets_worse) ... ok
 test_relative_deliverable_counts_as_written (tests.test_loop.LoopTest.test_relative_deliverable_counts_as_written) ... ok
 test_same_violation_stops_after_one_round (tests.test_loop.LoopTest.test_same_violation_stops_after_one_round) ... ok
 test_tool_call_then_verified_answer (tests.test_loop.LoopTest.test_tool_call_then_verified_answer) ... ok
@@ -54,9 +70,9 @@ test_text_search_reports_file_and_line (tests.test_reference.CitationTest.test_t
 test_unknown_clause_is_unverified (tests.test_reference.CitationTest.test_unknown_clause_is_unverified) ... ok
 test_unknown_standard_is_unverified (tests.test_reference.CitationTest.test_unknown_standard_is_unverified) ... ok
 test_wrong_value_is_a_mismatch (tests.test_reference.CitationTest.test_wrong_value_is_a_mismatch) ... ok
-test_cancelled_task_still_sends_done (tests.test_server_e2e.EntrySmokeTest.test_cancelled_task_still_sends_done) ... Executing <Task pending name='Task-42' coro=<EntrySmokeTest.test_cancelled_task_still_sends_done() running at /workspace/work/contest/kaggle-ple/repo/tests/test_server_e2e.py:274> wait_for=<Future pending cb=[BaseSelectorEventLoop._sock_write_done(8, handle=<Handle BaseS...events.py:317>)(), Task.task_wakeup()] created at /usr/local/lib/python3.12/asyncio/base_events.py:448> cb=[_run_until_complete_cb() at /usr/local/lib/python3.12/asyncio/base_events.py:181] created at /usr/local/lib/python3.12/asyncio/runners.py:100> took 0.715 seconds
+test_cancelled_task_still_sends_done (tests.test_server_e2e.EntrySmokeTest.test_cancelled_task_still_sends_done) ... Executing <Task pending name='Task-52' coro=<EntrySmokeTest.test_cancelled_task_still_sends_done() running at /workspace/work/contest/kaggle-ple/repo/tests/test_server_e2e.py:279> wait_for=<Future pending cb=[BaseSelectorEventLoop._sock_write_done(8, handle=<Handle BaseS...events.py:317>)(), Task.task_wakeup()] created at /usr/local/lib/python3.12/asyncio/base_events.py:448> cb=[_run_until_complete_cb() at /usr/local/lib/python3.12/asyncio/base_events.py:181] created at /usr/local/lib/python3.12/asyncio/runners.py:100> took 0.613 seconds
 ok
-test_smoke_task_writes_file_and_sends_done (tests.test_server_e2e.EntrySmokeTest.test_smoke_task_writes_file_and_sends_done) ... Executing <Task pending name='Task-47' coro=<EntrySmokeTest.test_smoke_task_writes_file_and_sends_done() running at /workspace/work/contest/kaggle-ple/repo/tests/test_server_e2e.py:255> wait_for=<Future pending cb=[BaseSelectorEventLoop._sock_write_done(8, handle=<Handle BaseS...events.py:317>)(), Task.task_wakeup()] created at /usr/local/lib/python3.12/asyncio/base_events.py:448> cb=[_run_until_complete_cb() at /usr/local/lib/python3.12/asyncio/base_events.py:181] created at /usr/local/lib/python3.12/asyncio/runners.py:100> took 0.510 seconds
+test_smoke_task_writes_file_and_sends_done (tests.test_server_e2e.EntrySmokeTest.test_smoke_task_writes_file_and_sends_done) ... Executing <Task pending name='Task-57' coro=<EntrySmokeTest.test_smoke_task_writes_file_and_sends_done() running at /workspace/work/contest/kaggle-ple/repo/tests/test_server_e2e.py:260> wait_for=<Future pending cb=[BaseSelectorEventLoop._sock_write_done(8, handle=<Handle BaseS...events.py:317>)(), Task.task_wakeup()] created at /usr/local/lib/python3.12/asyncio/base_events.py:448> cb=[_run_until_complete_cb() at /usr/local/lib/python3.12/asyncio/base_events.py:181] created at /usr/local/lib/python3.12/asyncio/runners.py:100> took 0.610 seconds
 ok
 test_ampere_and_va_units_exist (tests.test_units.ConvertTest.test_ampere_and_va_units_exist) ... ok
 test_below_absolute_zero_is_refused (tests.test_units.ConvertTest.test_below_absolute_zero_is_refused) ... ok
@@ -77,6 +93,6 @@ test_temperature_difference (tests.test_units.ConvertTest.test_temperature_diffe
 test_unknown_unit_names_alternatives (tests.test_units.ConvertTest.test_unknown_unit_names_alternatives) ... ok
 
 ----------------------------------------------------------------------
-Ran 70 tests in 2.845s
+Ran 86 tests in 2.987s
 
 OK

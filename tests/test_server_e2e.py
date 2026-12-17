@@ -148,6 +148,11 @@ class Entry:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                stream.close()  # type: ignore[union-attr]
+            except Exception:
+                pass
 
 
 class FakeEvaluator:
