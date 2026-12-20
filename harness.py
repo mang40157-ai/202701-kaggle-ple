@@ -48,8 +48,10 @@ quantities, units, constraints, citations and deliverable paths it found.
 - If the task lists MCP servers, their tools hold the project's data (documents, spreadsheets, \
 email, CAD). Call the tool the task names, or `mcp_list_tools` to find it and `mcp_call` to run it. \
 A value a tool returns is the task's answer: copy it exactly, do not retype or reformat it.
-- Plan briefly, then work step by step. Use `exec` to inspect and convert files, `read_file` and \
-`write_file` for deliverables.
+- Plan briefly, then work step by step. Use `exec` to inspect and convert files; for binary \
+files (.xlsx, .xls, .pdf, .docx, .zip) use python3 inside `exec` (openpyxl, pandas, pypdf or \
+zipfile) and print only what you need, because `read_file` reads text only and refuses binary \
+content. Use `read_file` for plain-text inputs and `write_file` for deliverables.
 - Never do engineering arithmetic in your head. Every number you report must come from \
 `calculate`, and every unit change from `convert_units`. If a tool refuses, fix the input; do not \
 adopt an unverified value.

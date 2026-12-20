@@ -39,7 +39,7 @@ serve.py             binds 0.0.0.0:$PORT, one task per WebSocket, always ends wi
 harness.py           5-step loop, deterministic tools first, reflection capped at 2
 ple_agent/           protocol client, model client, MCP client, unit table, calculator,
                      reference table, constraint checks, tool catalogue
-tests/               104 tests incl. a WebSocket smoke, a cancel test and the MCP stage
+tests/               121 tests incl. a WebSocket smoke, a cancel test and the MCP stage
 reports/             gate evidence (command, output, exit code)
 ```
 
@@ -61,6 +61,14 @@ local 26B model answered in one 8,755-token reply that took 856 s and never reac
 `write_file`, so the task scored 0 with one model call; a reply cut off at the cap now gets
 a one-line nudge to continue with tools, and two cut-off replies in a row demand a tool call
 (`reports/P5-pilot-local.md`).
+
+Binary read guard (2026-12-20, from the first dev smoke run): `read_file` refuses binary and
+office formats (`.xlsx`, `.xls`, `.pdf`, `.zip`, `.docx`, `.pptx` ...) and any content that
+still decodes as binary, returning a short `binary_file` error that points at `exec` with
+python3 (openpyxl, pandas, pypdf, zipfile). In the `wind-diaphragm-shear` smoke run the agent
+read a 6.9 KB `.xlsx` as text, the ZIP bytes came back as U+FFFD and the next model call
+failed with a server 500 before any deliverable was written; `tests/test_binary_guard.py`
+covers the refusal.
 
 Local pilot (2026-12-17 night, $0, `gemma4:26b`): six self-written tasks across the dev set's
 disciplines, two of them serving their data over MCP — **5/6 passed, mean 0.833, 1,506 s and

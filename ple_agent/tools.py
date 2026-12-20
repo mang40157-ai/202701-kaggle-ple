@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 from typing import Any
 
 from . import calc as calculate_module
@@ -34,6 +35,61 @@ from .protocol import Cancelled, TaskError
 MAX_TOOL_RESULT_CHARS = 12_000
 MAX_LOOKUP_FILES = 4
 MAX_LOOKUP_BYTES = 1_000_000
+
+# Binary and office container formats are never loaded into the prompt as text.
+# On the first dev smoke run (wind-diaphragm-shear, 2026-12-20) read_file handed the
+# agent the raw ZIP bytes of an .xlsx decoded as U+FFFD, and the next model call
+# failed with a server 500. read_file now refuses these formats and points at
+# `exec` + python3 (openpyxl / pandas / pypdf / zipfile) instead.
+BINARY_EXTENSIONS = frozenset({
+    # office documents and spreadsheets
+    ".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".docx", ".docm", ".doc", ".odt",
+    ".pptx", ".pptm", ".ppt", ".odp", ".pdf",
+    # archives
+    ".zip", ".7z", ".rar", ".gz", ".tgz", ".bz2", ".xz", ".tar", ".zst",
+    # images, audio, video
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".heic",
+    ".mp3", ".wav", ".ogg", ".flac", ".mp4", ".mov", ".avi", ".mkv", ".webm",
+    # executables and libraries
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".pyc", ".pyo", ".whl", ".jar",
+    # binary data and CAD containers
+    ".sqlite", ".sqlite3", ".db", ".parquet", ".feather", ".npy", ".npz",
+    ".pkl", ".pickle", ".h5", ".hdf5", ".mat", ".dwg", ".rvt", ".skp", ".3dm",
+})
+
+
+def binary_extension(path: str) -> str:
+    """Returns the lower-case extension when `path` names a binary/office format, else ""."""
+    name = posixpath.basename(str(path or "").replace("\\", "/").strip().strip("\"'"))
+    ext = posixpath.splitext(name)[1].lower()
+    return ext if ext in BINARY_EXTENSIONS else ""
+
+
+def looks_binary_text(text: str) -> bool:
+    """True when text decoded from a file still shows binary: NUL bytes, ZIP/PDF magic,
+    or a flood of U+FFFD replacement characters (>= 10% of the sample)."""
+    if not text:
+        return False
+    sample = text[:4000]
+    if "\x00" in sample or sample.startswith(("PK\x03\x04", "PK\x05\x06", "%PDF-")):
+        return True
+    replacement = sample.count("\ufffd")
+    return replacement >= 16 and replacement * 10 >= len(sample)
+
+
+def _binary_refusal(path: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "binary_file",
+        "path": path,
+        "message": (
+            f"{path} is a binary file, not text: read_file does not load binary content into the prompt. "
+            "Use `exec` with python3 instead - openpyxl or pandas for .xlsx/.xls/.xlsm, pypdf for .pdf, "
+            "zipfile or `unzip -p` for .zip/.docx/.pptx - and print only the rows or fields you need "
+            "(or write a .csv/.txt and read that). Do not call read_file on it again."
+        ),
+    }
+
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -56,7 +112,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file from the task container. Paths may be absolute or relative to the workdir.",
+            "description": "Read a text file from the task container. Paths may be absolute or relative to the workdir. "
+                           "Binary files (.xlsx, .xls, .pdf, .zip, .docx ...) are refused with an error: extract them "
+                           "with `exec` and python3 (openpyxl, pandas, pypdf, zipfile) instead.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -324,8 +382,12 @@ class ToolRunner:
         if not path:
             return {"ok": False, "error": "missing_path", "message": "path is required"}
         guard.check_path(path, self.session.workdir, tool="read_file")
+        if binary_extension(path):
+            return _binary_refusal(path)
         max_bytes = int(args.get("max_bytes") or 2_000_000)
         text = await self.session.read_text(path, max_bytes=max_bytes)
+        if looks_binary_text(text):
+            return _binary_refusal(path)
         payload = {"ok": True, "path": path, "bytes": len(text.encode())}
         if len(text) > MAX_TOOL_RESULT_CHARS:
             payload["output_truncated"] = True
@@ -363,7 +425,11 @@ class ToolRunner:
         path = str(args.get("path") or "").strip()
         if not text and path:
             guard.check_path(path, self.session.workdir, tool="parse_input")
+            if binary_extension(path):
+                return _binary_refusal(path)
             text = await self.session.read_text(path)
+            if looks_binary_text(text):
+                return _binary_refusal(path)
         if not text:
             text = self.session.instruction
         return parse_module.parse_input(str(text))
@@ -403,7 +469,11 @@ class ToolRunner:
         for path in list(paths)[:MAX_LOOKUP_FILES]:
             try:
                 guard.check_path(str(path), self.session.workdir, tool="lookup_reference")
+                if binary_extension(str(path)):
+                    continue
                 text = await self.session.read_text(str(path), max_bytes=MAX_LOOKUP_BYTES)
+                if looks_binary_text(text):
+                    continue
             except (TaskError, Cancelled, guard.GuardError):
                 continue
             searched.append(str(path))
