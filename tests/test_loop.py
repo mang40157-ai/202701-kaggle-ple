@@ -228,6 +228,45 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         await solve(session, model)
         second_nudge = [m for m in model.calls[2] if m.get("role") == "user"][-1]["content"]
         self.assertIn("must be one tool call", second_nudge)
+    async def test_deliverable_is_forced_after_the_call_budget_is_spent(self):
+        """2026-12-21: 30 calls of exploration hit MAX_MODEL_CALLS and the old guard skipped the
+        forced write round, so both measured dev tasks ended with no file (ERR_NO_SUBMISSION)."""
+        import harness as harness_module
+        old_calls, old_ensure = harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS
+        harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = 2, 3
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            model = ScriptedModel([
+                Reply(tool_calls=[ToolCall(id="c1", name="send_email", arguments="{}")], finish_reason="tool_calls"),
+                Reply(tool_calls=[ToolCall(id="c2", name="send_email", arguments="{}")], finish_reason="tool_calls"),
+                Reply(content="Still exploring, no file yet."),
+                Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = old_calls, old_ensure
+        self.assertIn("/app/report.md", session.written)
+        self.assertIn("Files written: /app/report.md", final)
+        self.assertIn("Verification: budget", final)
+
+    async def test_write_nudge_appears_when_calls_run_low(self):
+        import harness as harness_module
+        old_calls, old_left = harness_module.MAX_MODEL_CALLS, harness_module.FORCE_WRITE_CALLS_LEFT
+        harness_module.MAX_MODEL_CALLS, harness_module.FORCE_WRITE_CALLS_LEFT = 8, 6
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            model = ScriptedModel([
+                Reply(tool_calls=[ToolCall(id="c1", name="send_email", arguments="{}")], finish_reason="tool_calls"),
+                Reply(tool_calls=[ToolCall(id="c2", name="send_email", arguments="{}")], finish_reason="tool_calls"),
+                Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+                Reply(content="Wrote /app/report.md."),
+            ])
+            await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS, harness_module.FORCE_WRITE_CALLS_LEFT = old_calls, old_left
+        third_call_messages = " ".join(str(m.get("content", "")) for m in model.calls[2])
+        self.assertIn("write_file NOW", third_call_messages)
+        self.assertIn("/app/report.md", third_call_messages)
 
 
 if __name__ == "__main__":

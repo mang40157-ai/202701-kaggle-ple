@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 from ple_agent import constraints as constraints_module
 from ple_agent import parse as parse_module
@@ -32,10 +33,17 @@ from ple_agent.model import ModelClient, ModelError, dump_tool_arguments
 from ple_agent.protocol import Cancelled, TaskError
 from ple_agent.tools import ToolRunner, env_int, to_json
 
-MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 30)
+MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 40)
 MAX_REFLECTIONS = env_int("PLE_MAX_REFLECTIONS", 2)
 TIME_RESERVE_SEC = env_int("PLE_TIME_RESERVE_SEC", 150)
 MAX_TOOL_ROUNDS_PER_CALL = 8
+# 2026-12-21 밤샘 1차 분석(0점 2과제: 30콜을 탐색에 다 쓰고 파일 0개): 과제 벽시계 상한과
+# 강제 write 안내. TASK_TIME_CAP_SEC=0이면 끔. 상한 600초 전부터는 미작성 딜리버러블이
+# 있으면 write_file을 먼저 쓰라고 user 메시지로 요구한다(도구를 막지는 않는다).
+TASK_TIME_CAP_SEC = env_int("PLE_TASK_TIME_CAP_SEC", 0)
+FORCE_WRITE_CALLS_LEFT = env_int("PLE_FORCE_WRITE_CALLS_LEFT", 6)
+FORCE_WRITE_TIME_LEFT = env_int("PLE_FORCE_WRITE_TIME_LEFT", 600)
+ENSURE_EXTRA_CALLS = env_int("PLE_ENSURE_EXTRA_CALLS", 3)
 
 SYSTEM_PROMPT = """You are an engineering agent solving one long-horizon task from a benchmark of \
 structural, civil, electrical and mechanical engineering problems. You work inside the task's own \
@@ -98,6 +106,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     client = model or ModelClient(session)
     mcp = await _start_mcp(session)
     tools = ToolRunner(session, mcp=mcp)
+    started_at = time.monotonic()
     await session.log(f"harness start: session={session.session_id or 'unknown'} workdir={session.workdir}")
 
     survey = await tools.survey()
@@ -117,11 +126,16 @@ async def solve(session, model: ModelClient | None = None) -> str:
     draft = ""
     stop_reason = "budget"
     last_error = ""
+    last_write_nudge = -99
 
     while model_calls < MAX_MODEL_CALLS:
-        if _out_of_time(session):
+        if _out_of_time(session) or _past_task_cap(started_at):
             stop_reason = "time"
             break
+        if (_should_nudge_write(parsed, session, model_calls, started_at)
+                and model_calls - last_write_nudge >= 3):
+            messages.append({"role": "user", "content": _write_nudge(parsed, session, model_calls)})
+            last_write_nudge = model_calls
         try:
             reply = await client.chat(messages, tools.schemas())
         except Cancelled:
@@ -229,6 +243,35 @@ def _out_of_time(session) -> bool:
     return left is not None and left < TIME_RESERVE_SEC
 
 
+def _past_task_cap(started_at: float) -> bool:
+    """TRUE when the harness's own wall-clock cap for one task has been reached."""
+    return TASK_TIME_CAP_SEC > 0 and (time.monotonic() - started_at) >= TASK_TIME_CAP_SEC
+
+
+def _missing_deliverables(parsed: dict, session) -> list:
+    return [path for path in parsed["deliverables"] if not _is_written(session, path)]
+
+
+def _should_nudge_write(parsed: dict, session, model_calls: int, started_at: float) -> bool:
+    """Missing deliverables with few calls or few seconds of the task cap left."""
+    if not _missing_deliverables(parsed, session):
+        return False
+    if FORCE_WRITE_CALLS_LEFT > 0 and (MAX_MODEL_CALLS - model_calls) <= FORCE_WRITE_CALLS_LEFT:
+        return True
+    if (TASK_TIME_CAP_SEC > 0 and FORCE_WRITE_TIME_LEFT > 0
+            and (TASK_TIME_CAP_SEC - (time.monotonic() - started_at)) <= FORCE_WRITE_TIME_LEFT):
+        return True
+    return False
+
+
+def _write_nudge(parsed: dict, session, model_calls: int) -> str:
+    missing = _missing_deliverables(parsed, session)
+    return ("Your call budget or task time is nearly used and these named deliverables are still missing: "
+            + ", ".join(missing[:5])
+            + ". Call write_file NOW with your best complete content for them, then use any calls left to "
+              "improve them. Do not keep exploring.")
+
+
 def _improved(previous: dict, current: dict) -> bool:
     """True when the new draft has fewer blocking violations and no new kind."""
     before = previous.get("blocking", [])
@@ -279,35 +322,48 @@ async def _ask_for_summary(client: ModelClient, messages: list[dict], session) -
 
 async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools: ToolRunner, session,
                                parsed: dict, answer: str, model_calls: int) -> str:
-    """One forced round when a named deliverable was never written."""
-    missing = [path for path in parsed["deliverables"] if not _is_written(session, path)]
-    if not missing or _out_of_time(session) or model_calls >= MAX_MODEL_CALLS:
+    """Forced write rounds when a named deliverable was never written.
+
+    Runs regardless of model_calls (2026-12-21 fix: a task that spent all 30 calls exploring
+    skipped this block because model_calls >= MAX_MODEL_CALLS and ended with no files at all).
+    Up to ENSURE_EXTRA_CALLS calls outside the normal budget, only while task time remains.
+    """
+    missing = _missing_deliverables(parsed, session)
+    if not missing or _out_of_time(session):
         return answer
     messages.append({"role": "assistant", "content": answer or "(no answer yet)"})
-    messages.append({
-        "role": "user",
-        "content": (
-            "The task names these deliverables that do not exist yet: "
-            + ", ".join(missing[:5])
-            + ". Write them now with write_file, then reply with a one-paragraph summary."
-        ),
-    })
-    try:
-        reply = await client.chat(messages, tools.schemas())
-    except (ModelError, Cancelled):
-        return answer
-    await _report_usage(session, client.model, reply)
-    for call in reply.tool_calls:
-        if call.name != "write_file":
-            continue
-        arguments, error = dump_tool_arguments(call.arguments)
-        if error:
-            continue
-        await tools.run(call.name, arguments)
-    summary = (reply.content or "").strip()
-    if summary and not reply.tool_calls:
-        return summary
-    return answer or summary
+    for _attempt in range(max(1, ENSURE_EXTRA_CALLS)):
+        messages.append({
+            "role": "user",
+            "content": (
+                "The task names these deliverables that do not exist yet: "
+                + ", ".join(missing[:5])
+                + ". Write them now with write_file, then reply with a one-paragraph summary."
+            ),
+        })
+        try:
+            reply = await client.chat(messages, tools.schemas())
+        except (ModelError, Cancelled):
+            break
+        await _report_usage(session, client.model, reply)
+        if reply.tool_calls:
+            messages.append(reply.as_assistant_message())
+            for call in reply.tool_calls:
+                if call.name != "write_file":
+                    continue
+                arguments, error = dump_tool_arguments(call.arguments)
+                if error:
+                    continue
+                await tools.run(call.name, arguments)
+        else:
+            messages.append({"role": "assistant", "content": reply.content or "(empty)"})
+        summary = (reply.content or "").strip()
+        if summary and not reply.tool_calls:
+            answer = summary
+        missing = _missing_deliverables(parsed, session)
+        if not missing:
+            break
+    return answer
 
 
 def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_reason: str,

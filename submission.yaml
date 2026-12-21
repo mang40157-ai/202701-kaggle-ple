@@ -6,6 +6,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   LOG_LEVEL: "info"
-  PLE_MAX_MODEL_CALLS: "30"
+  PLE_MAX_MODEL_CALLS: "40"
   PLE_MAX_REFLECTIONS: "2"
   PLE_MAX_OUTPUT_TOKENS: "1600"
+  PLE_TASK_TIME_CAP_SEC: "3300"
