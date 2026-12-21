@@ -432,6 +432,63 @@ class ZipSubmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("table.csv", final)
         self.assertTrue(any("zip check" in entry for entry in session.logs))
 
+    async def test_first_zip_pass_injects_format_passed_prompt(self):
+        """2026-12-22 밤샘 4차: zip did not exist at call 14 (problems=[]) and passed at call 15
+        (problems=[]), so before/after equality hid the pass. The FIRST pass must log ok and
+        inject the 'content not verified, keep working' prompt with the calls left."""
+        import harness as harness_module
+        old_gate = harness_module.WRITE_GATE_CALL
+        harness_module.WRITE_GATE_CALL = 1
+        try:
+            session = ZipFakeSession(self.INSTRUCTION)
+            session.zip_checks = [
+                {"zip": "/app/proj/output/submission.zip", "missing": [], "invalid": [],
+                 "members": {"report.md": 12, "table.csv": 20}},
+            ]
+            model = ScriptedModel([
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK")], finish_reason="tool_calls"),
+                Reply(content="Done."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.WRITE_GATE_CALL = old_gate
+        second = " ".join(str(m.get("content", "")) for m in model.calls[1])
+        self.assertIn("FORMAT CHECK PASSED", second)
+        self.assertIn("CONTENT NOT YET VERIFIED", second)
+        self.assertIn("model calls", second)
+        self.assertTrue(any("zip check at call 1: ok" in entry for entry in session.logs))
+        self.assertIn("Submission check: ok", final)
+
+    async def test_empty_sheet_problem_keeps_gate_and_refuses_answer(self):
+        import harness as harness_module
+        old_gate = harness_module.WRITE_GATE_CALL
+        old_calls = harness_module.MAX_MODEL_CALLS
+        harness_module.WRITE_GATE_CALL = 1
+        harness_module.MAX_MODEL_CALLS = 2
+        try:
+            session = ZipFakeSession(self.INSTRUCTION)
+            empty_sheet = {"zip": "/app/proj/output/submission.zip", "missing": [],
+                           "invalid": ["table.csv: empty sheet(s) with no data rows: Sheet1"],
+                           "members": {"report.md": 12, "table.csv": 20}}
+            session.zip_checks = [dict(empty_sheet) for _ in range(6)]
+            model = ScriptedModel([
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK")], finish_reason="tool_calls"),
+                Reply(content="Placeholder only."),
+                Reply(content="Still placeholder."),
+                Reply(content="Still placeholder."),
+                Reply(content="Still placeholder."),
+                Reply(content="Still placeholder."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.WRITE_GATE_CALL = old_gate
+            harness_module.MAX_MODEL_CALLS = old_calls
+        second = " ".join(str(m.get("content", "")) for m in model.calls[1])
+        self.assertIn("empty sheet", second)
+        self.assertTrue(any("empty sheet" in entry for entry in session.logs))
+        self.assertIn("Submission check: FAILED", final)
+        self.assertIn("empty sheet", final)
+
 
 
 if __name__ == "__main__":

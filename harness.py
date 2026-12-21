@@ -89,7 +89,9 @@ not in the material, say it is unconfirmed instead of inventing a clause, a tabl
 `check_constraints` with `equilibrium`.
 - Write every deliverable as a real file at the path the task names, in a format the grader can \
 read (plain text, CSV, JSON, YAML, DOCX, XLSX, PPTX, PDF). Use the exact absolute path listed \
-under Named deliverables. Relative paths resolve against the task root (the project directory).
+under Named deliverables. Relative paths resolve against the task root (the project directory). \
+A workbook whose sheets hold only the header row fails grading: every worksheet must carry its \
+computed data rows before you finish.
 - Create a first COMPLETE version of every named deliverable within your first 8 model calls, \
 before you have read every document: `write_file` for text files, and for an archive (.zip) \
 build it with `exec` + python3 (zipfile) and leave it at the exact path. Then improve it in \
@@ -210,18 +212,25 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     "content": to_json(result),
                 })
             if any(call.name in ("exec", "write_file") for call in reply.tool_calls):
-                before_zip = tuple(_zip_problems(session))
+                # 2026-12-22 밤샘 4차: problems가 비어 있는 것만으로는 "통과"를 감지하지 못했다
+                # (zip이 없을 때도 problems=[], 첫 통과 직후에도 problems=[] → after != before가 거짓).
+                # checked·problems 상태 전이로 판정해 첫 통과 안내를 반드시 주입한다.
+                before_state = _zip_state(session)
+                before_problems = list(before_state.get("problems") or [])
+                before_ok = bool(before_state.get("checked")) and not before_problems
                 await _refresh_written(session, tools, parsed)
-                after_zip = tuple(_zip_problems(session))
-                if after_zip != before_zip:
-                    if after_zip:
+                after_state = _zip_state(session)
+                after_zip = list(after_state.get("problems") or [])
+                after_ok = bool(after_state.get("checked")) and not after_zip
+                if after_zip:
+                    if after_zip != before_problems:
                         messages.append({"role": "user", "content": _zip_fix_prompt(after_zip, model_calls)})
                         await session.log(f"zip check at call {model_calls}: " + "; ".join(after_zip[:6]))
-                    else:
-                        calls_left = max(0, MAX_MODEL_CALLS - model_calls)
-                        if calls_left > 0:
-                            messages.append({"role": "user", "content": _zip_passed_prompt(calls_left)})
-                        await session.log(f"zip check at call {model_calls}: ok")
+                elif after_ok and not before_ok:
+                    calls_left = max(0, MAX_MODEL_CALLS - model_calls)
+                    if calls_left > 0:
+                        messages.append({"role": "user", "content": _zip_passed_prompt(calls_left)})
+                    await session.log(f"zip check at call {model_calls}: ok")
             continue
 
         draft = (reply.content or "").strip()
@@ -423,9 +432,30 @@ def check():
                 if low.endswith(".xlsx"):
                     try:
                         import openpyxl
+
+                        def _has_data_rows(ws):
+                            for i, row in enumerate(ws.iter_rows(values_only=True)):
+                                if i == 0:
+                                    continue
+                                for cell in row:
+                                    if cell is not None and str(cell).strip() != "":
+                                        return True
+                            return False
+
                         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
                         if not wb.sheetnames:
                             res["invalid"].append(name + ": workbook has no sheets")
+                        else:
+                            empty = [ws.title for ws in wb.worksheets if not _has_data_rows(ws)]
+                            if empty:
+                                # Cached-value read shows None for uncached formulas: re-check with
+                                # data_only=False so a formula row is not reported as empty.
+                                wb2 = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)
+                                empty = [ws.title for ws in wb2.worksheets
+                                         if ws.title in empty and not _has_data_rows(ws)]
+                            if empty:
+                                res["invalid"].append(name + ": empty sheet(s) with no data rows: "
+                                                      + ", ".join(empty[:12]))
                     except ImportError:
                         pass
                     except Exception as exc:
@@ -519,10 +549,15 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
 
 
 def _zip_passed_prompt(calls_left: int) -> str:
+    # 2026-12-22 밤샘 4차(페이블 지적): "PASSED"라는 말이 완료로 읽혀 모델이 멈췄다.
+    # 형식·행 검사만 통과했다는 점과 아직 내용은 채점 전이라는 점을 분명히 한다.
     return (
-        "SUBMISSION CHECK PASSED: all required members are inside the archive and readable. "
-        f"You have {calls_left} model calls left: use them to check the numbers, complete the tables "
-        "and improve accuracy before your final answer."
+        "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the submission "
+        "archive, opens, and every worksheet holds data rows. The grader still checks the engineering "
+        "values inside those files (computed numbers, schedule rows, constraint-register clauses, "
+        f"design-basis conflicts). You still have {calls_left} model calls: use them to compute and fill "
+        "the real values in every table, keep the files consistent, rebuild the archive after each "
+        "change, and do not stop with placeholder rows or a short summary while calls remain."
     )
 
 
