@@ -490,6 +490,58 @@ class ZipSubmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("empty sheet", final)
 
 
+    def test_tool_error_signature_and_pivot_prompt(self):
+        """2026-12-22 밤샘 5차: 같은 실패 2회 연속 감지용 서명과 전환 안내."""
+        import harness
+        sig1 = harness._tool_error_signature("exec", {"ok": False, "output": "Traceback\nModuleNotFoundError: x"})
+        sig2 = harness._tool_error_signature("exec", {"ok": True, "output": "Boundary not found in A-ROOF"})
+        self.assertEqual(sig1, "exec: ModuleNotFoundError: x")
+        self.assertEqual(sig2, "exec: Boundary not found in A-ROOF")
+        self.assertEqual(harness._tool_error_signature("exec", {"ok": True, "output": "done"}), "")
+        self.assertIn("twice in a row", harness._pivot_prompt(sig1))
+
+    def test_zip_check_template_flags_placeholder_rows(self):
+        """5차 내용 게이트 보완: xlsx 데이터 셀의 TBD/placeholder/representative 를 invalid 로 잡는다."""
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import openpyxl
+        import harness
+
+        def make_zip(path, rows):
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Sheet1"
+            for r in rows:
+                ws.append(r)
+            buf = io.BytesIO()
+            wb.save(buf)
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("tbl.xlsx", buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as td:
+            ok_zip = os.path.join(td, "ok.zip")
+            make_zip(ok_zip, [["a", "b"], [1, 2.5]])
+            bad_zip = os.path.join(td, "bad.zip")
+            make_zip(bad_zip, [["a", "b"], ["TBD", "representative values"]])
+
+            def check(zp):
+                script = harness._zip_check_script(zp, ["tbl.xlsx"])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    exec(compile(script, "zipcheck", "exec"), {})
+                line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+                return json.loads(line.split("=", 1)[1])
+
+            good = check(ok_zip)
+            bad = check(bad_zip)
+        self.assertEqual(good["invalid"], [])
+        self.assertTrue(any("placeholder" in x for x in bad["invalid"]))
+
+
 
 if __name__ == "__main__":
     unittest.main()

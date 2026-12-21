@@ -36,7 +36,7 @@ from ple_agent.model import ModelClient, ModelError, dump_tool_arguments
 from ple_agent.protocol import Cancelled, TaskError
 from ple_agent.tools import ToolRunner, env_int, to_json
 
-MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 40)
+MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 60)
 MAX_REFLECTIONS = env_int("PLE_MAX_REFLECTIONS", 2)
 TIME_RESERVE_SEC = env_int("PLE_TIME_RESERVE_SEC", 150)
 MAX_TOOL_ROUNDS_PER_CALL = 8
@@ -163,6 +163,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
     last_write_nudge = -99
     gate_announced = False
     refused_answers = 0
+    last_tool_error = ""
+    tool_error_repeat = 0
 
     while model_calls < MAX_MODEL_CALLS:
         if _out_of_time(session) or _past_task_cap(started_at):
@@ -196,6 +198,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
         if reply.tool_calls:
             messages.append(reply.as_assistant_message())
             rounds = 0
+            tool_error_sig = ""
             for call in reply.tool_calls:
                 if rounds >= MAX_TOOL_ROUNDS_PER_CALL:
                     break
@@ -211,6 +214,9 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     "tool_call_id": call.id,
                     "content": to_json(result),
                 })
+                sig = _tool_error_signature(call.name, result)
+                if sig:
+                    tool_error_sig = sig
             if any(call.name in ("exec", "write_file") for call in reply.tool_calls):
                 # 2026-12-22 밤샘 4차: problems가 비어 있는 것만으로는 "통과"를 감지하지 못했다
                 # (zip이 없을 때도 problems=[], 첫 통과 직후에도 problems=[] → after != before가 거짓).
@@ -231,6 +237,20 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     if calls_left > 0:
                         messages.append({"role": "user", "content": _zip_passed_prompt(calls_left)})
                     await session.log(f"zip check at call {model_calls}: ok")
+            # 2026-12-22 밤샘 5차: 같은 실패가 두 번 연속 나오면(실측: DXF 경계 추출에 7콜 소진)
+            # 같은 경로를 반복하지 말고 다른 입력·방법으로 전환하도록 한 번만 안내한다.
+            if tool_error_sig:
+                if tool_error_sig == last_tool_error:
+                    tool_error_repeat += 1
+                else:
+                    last_tool_error = tool_error_sig
+                    tool_error_repeat = 1
+                if tool_error_repeat == 2:
+                    messages.append({"role": "user", "content": _pivot_prompt(tool_error_sig)})
+                    await session.log(f"pivot prompt at call {model_calls}: {tool_error_sig[:100]}")
+            else:
+                last_tool_error = ""
+                tool_error_repeat = 0
             continue
 
         draft = (reply.content or "").strip()
@@ -442,6 +462,19 @@ def check():
                                         return True
                             return False
 
+                        def _has_placeholder(ws):
+                            for i, row in enumerate(ws.iter_rows(values_only=True)):
+                                if i == 0:
+                                    continue
+                                for cell in row:
+                                    if cell is None:
+                                        continue
+                                    val = str(cell).strip().lower()
+                                    if (val in ("tbd", "tba", "placeholder", "representative", "pending")
+                                            or "placeholder" in val or "representative" in val or "tbd" in val):
+                                        return True
+                            return False
+
                         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
                         if not wb.sheetnames:
                             res["invalid"].append(name + ": workbook has no sheets")
@@ -456,6 +489,11 @@ def check():
                             if empty:
                                 res["invalid"].append(name + ": empty sheet(s) with no data rows: "
                                                       + ", ".join(empty[:12]))
+                            else:
+                                ph = [ws.title for ws in wb.worksheets if _has_placeholder(ws)]
+                                if ph:
+                                    res["invalid"].append(name + ": placeholder/TBD values in sheet(s): "
+                                                          + ", ".join(ph[:12]))
                     except ImportError:
                         pass
                     except Exception as exc:
@@ -536,6 +574,28 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
     state["problems"] = problems
 
 
+def _tool_error_signature(name: str, result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    text = str(result.get("output") or result.get("message") or result.get("error") or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    tail = lines[-1] if lines else ""
+    low = (tail + " " + str(result.get("error") or "")).lower()
+    failed = result.get("ok") is False or any(
+        k in low for k in ("not found", "traceback", "error", "no such"))
+    if not failed:
+        return ""
+    return name + ": " + (re.sub(r"\s+", " ", tail)[:120] or str(result.get("error") or "failure"))
+
+
+def _pivot_prompt(signature: str) -> str:
+    return (
+        "The same failure has just happened twice in a row (" + signature[:120] + "). Do not retry that "
+        "approach again: switch to a different source document or parsing method, or proceed with the "
+        "numbers you already have, and write the deliverable with real computed values."
+    )
+
+
 def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
     left = max(0, MAX_MODEL_CALLS - model_calls)
     return (
@@ -556,8 +616,9 @@ def _zip_passed_prompt(calls_left: int) -> str:
         "archive, opens, and every worksheet holds data rows. The grader still checks the engineering "
         "values inside those files (computed numbers, schedule rows, constraint-register clauses, "
         f"design-basis conflicts). You still have {calls_left} model calls: use them to compute and fill "
-        "the real values in every table, keep the files consistent, rebuild the archive after each "
-        "change, and do not stop with placeholder rows or a short summary while calls remain."
+        "the real values in every table — every scenario, wall line, station and cost row the task asks "
+        "for, not one representative row per sheet — keep the files consistent, rebuild the archive "
+        "after each change, and do not stop with placeholder rows or a short summary while calls remain."
     )
 
 
