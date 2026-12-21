@@ -265,7 +265,8 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         finally:
             harness_module.MAX_MODEL_CALLS, harness_module.FORCE_WRITE_CALLS_LEFT = old_calls, old_left
         third_call_messages = " ".join(str(m.get("content", "")) for m in model.calls[2])
-        self.assertIn("write_file NOW", third_call_messages)
+        self.assertIn("Create them NOW", third_call_messages)
+        self.assertIn("write_file", third_call_messages)
         self.assertIn("/app/report.md", third_call_messages)
 
 

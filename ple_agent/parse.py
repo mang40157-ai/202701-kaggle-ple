@@ -28,7 +28,10 @@ _CITATION_RE = re.compile(
     r"([A-Z]?\d+(?:\.\d+)*(?:\([A-Za-z0-9]{1,3}\))*(?:\s*Table\s*[\d.\-]+)?))?",
     re.IGNORECASE,
 )
-_PATH_RE = re.compile(r"(/(?:[\w.\-]+/)*[\w.\-]+)")
+_PATH_RE = re.compile(r"(?<![\w./])(/(?:[\w.\-]+/)*[\w.\-]+)")
+_DELIVERABLE_LINE_RE = re.compile(
+    r"(deliverable|write .*? to|save .*? as|submit|output/)", re.IGNORECASE
+)
 _REL_PATH_RE = re.compile(
     r"(?<![\w/])((?:[\w.\-]+/)*[\w.\-]+\.(?:txt|md|csv|json|yaml|yml|py|html|xml|docx|xlsx|pptx|pdf|dwg|dxf|ifc|svg|png))\b",
     re.IGNORECASE,
@@ -37,6 +40,7 @@ _DELIVERABLE_WORDS = re.compile(r"(deliverable|output|report|drawing|schedule|wr
 _FILE_EXTENSIONS = {
     ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".py", ".html", ".xml",
     ".docx", ".xlsx", ".pptx", ".pdf", ".dwg", ".dxf", ".ifc", ".svg", ".png",
+    ".zip", ".eml", ".idf", ".ply", ".cc", ".hh", ".ies", ".sec",
 }
 
 
@@ -91,11 +95,24 @@ def parse_input(text: str) -> dict:
             break
 
     deliverables = []
+    preferred = []
+    for line in text.splitlines():
+        if not _DELIVERABLE_LINE_RE.search(line):
+            continue
+        for match in _PATH_RE.finditer(line):
+            path = match.group(1).rstrip(".")
+            extension = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+            if extension in _FILE_EXTENSIONS and path not in preferred:
+                preferred.append(path)
     for match in _PATH_RE.finditer(text):
         path = match.group(1).rstrip(".")
         extension = "." + path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
         if extension in _FILE_EXTENSIONS and path not in deliverables:
             deliverables.append(path)
+    # 2026-12-21: frame-extension-method에서 입력 파일(/handover/instruction_to_engineer.md)이
+    # 딜리버러블로 잘못 잡혔다. 'write ... to'·'deliverable' 문장 안의 경로를 우선한다.
+    if preferred:
+        deliverables = preferred + [p for p in deliverables if p not in preferred]
     if not deliverables:
         # a task often names a file relative to the workdir ("hello.txt", "memo.md")
         for match in _REL_PATH_RE.finditer(text):

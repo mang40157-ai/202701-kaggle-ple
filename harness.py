@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 
 from ple_agent import constraints as constraints_module
@@ -165,6 +166,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     "tool_call_id": call.id,
                     "content": to_json(result),
                 })
+            await _refresh_written(session, tools, parsed)
             continue
 
         draft = (reply.content or "").strip()
@@ -252,6 +254,28 @@ def _missing_deliverables(parsed: dict, session) -> list:
     return [path for path in parsed["deliverables"] if not _is_written(session, path)]
 
 
+async def _refresh_written(session, tools, parsed: dict) -> None:
+    """Remembers deliverables that already exist in the container (e.g. a zip built with exec).
+
+    write_file is not the only way a deliverable is produced: frame-extension-method asks for
+    output/submission.zip, which the model builds in python. Without this probe the loop would
+    keep demanding write_file for a file that is already on disk.
+    """
+    for path in parsed.get("deliverables", []):
+        if _is_written(session, path):
+            continue
+        probe = "test -s " + shlex.quote(path) + " && echo __ple_present__ || echo __ple_absent__"
+        try:
+            result = await tools.run("exec", {"command": probe, "timeout_sec": 30})
+        except Exception:
+            continue
+        if "__ple_present__" in json.dumps(result, ensure_ascii=False):
+            try:
+                session._remember(path)
+            except Exception:
+                pass
+
+
 def _should_nudge_write(parsed: dict, session, model_calls: int, started_at: float) -> bool:
     """Missing deliverables with few calls or few seconds of the task cap left."""
     if not _missing_deliverables(parsed, session):
@@ -268,8 +292,9 @@ def _write_nudge(parsed: dict, session, model_calls: int) -> str:
     missing = _missing_deliverables(parsed, session)
     return ("Your call budget or task time is nearly used and these named deliverables are still missing: "
             + ", ".join(missing[:5])
-            + ". Call write_file NOW with your best complete content for them, then use any calls left to "
-              "improve them. Do not keep exploring.")
+            + ". Create them NOW: write_file for text deliverables, and for an archive (.zip) build it with "
+              "exec + python3 (zipfile) and leave it at the exact path. Then use any calls left to improve it. "
+              "Do not keep exploring.")
 
 
 def _improved(previous: dict, current: dict) -> bool:
@@ -338,7 +363,8 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
             "content": (
                 "The task names these deliverables that do not exist yet: "
                 + ", ".join(missing[:5])
-                + ". Write them now with write_file, then reply with a one-paragraph summary."
+                + ". Create them now — write_file for text files; for an archive (.zip) build it with exec + "
+                  "python3 (zipfile) at the exact path — then reply with a one-paragraph summary."
             ),
         })
         try:
@@ -360,6 +386,7 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
         summary = (reply.content or "").strip()
         if summary and not reply.tool_calls:
             answer = summary
+        await _refresh_written(session, tools, parsed)
         missing = _missing_deliverables(parsed, session)
         if not missing:
             break
