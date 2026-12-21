@@ -53,6 +53,11 @@ WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 12)
 WRITE_GATE_SEC = env_int("PLE_WRITE_GATE_SEC", 1500)
 WRITE_GATE_TOOLS = frozenset({"write_file", "exec", "calculate", "convert_units", "check_constraints", "lookup_reference"})
 MAX_ANSWER_REFUSALS = env_int("PLE_MAX_ANSWER_REFUSALS", 2)
+# 2026-12-22 밤샘 3차(wind-diaphragm-shear: 369초·17콜 만에 5개 중 2개만 든 zip을 "verified"로 수락해 0점):
+# zip 딜리버러블이 생기면 지시문이 백틱으로 명시한 필수 멤버를 zip 내부에서 대조하고 형식까지 검사한다.
+ZIP_REQUIRED_MEMBER_EXTS = ("xlsx", "xls", "dxf", "pdf", "docx", "pptx", "md", "csv", "json", "txt", "yaml", "yml")
+ZIP_CHECK_SKIP_NAMES = frozenset({"task.md", "readme.md", "instruction.md", "instructions.md"})
+_ZIP_CHECK_MARKER = "PLE_ZIP_CHECK="
 _PROJECT_ROOT_RE = re.compile(r"You are working in `(/[^`\n]+)`")
 
 SYSTEM_PROMPT = """You are an engineering agent solving one long-horizon task from a benchmark of \
@@ -67,9 +72,14 @@ quantities, units, constraints, citations and deliverable paths it found.
 email, CAD). Call the tool the task names, or `mcp_list_tools` to find it and `mcp_call` to run it. \
 A value a tool returns is the task's answer: copy it exactly, do not retype or reformat it.
 - Plan briefly, then work step by step. Use `exec` to inspect and convert files; for binary \
-files (.xlsx, .xls, .pdf, .docx, .zip) use python3 inside `exec` (openpyxl, pandas, pypdf or \
-zipfile) and print only what you need, because `read_file` reads text only and refuses binary \
-content. Use `read_file` for plain-text inputs and `write_file` for deliverables.
+files (.xlsx, .xls, .pdf, .docx, .zip) use python3 inside `exec` (openpyxl, ezdxf, reportlab, \
+pdfplumber, pymupdf or zipfile — the task brief lists the packages installed) and print only \
+what you need, because `read_file` reads text only and refuses binary content. Use `read_file` \
+for plain-text inputs and `write_file` for deliverables.
+- A `python3 -c` one-liner cannot contain a compound statement (`with`, `for`, `if`) after a \
+semicolon: use a heredoc (`python3 - <<'PY' ... PY`) or put real newlines inside the quoted \
+code. Check whether a library exists only when the brief does not name it: unlisted packages \
+(pandas, pypdf) are not installed and cost a wasted call.
 - Never do engineering arithmetic in your head. Every number you report must come from \
 `calculate`, and every unit change from `convert_units`. If a tool refuses, fix the input; do not \
 adopt an unverified value.
@@ -200,7 +210,18 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     "content": to_json(result),
                 })
             if any(call.name in ("exec", "write_file") for call in reply.tool_calls):
+                before_zip = tuple(_zip_problems(session))
                 await _refresh_written(session, tools, parsed)
+                after_zip = tuple(_zip_problems(session))
+                if after_zip != before_zip:
+                    if after_zip:
+                        messages.append({"role": "user", "content": _zip_fix_prompt(after_zip, model_calls)})
+                        await session.log(f"zip check at call {model_calls}: " + "; ".join(after_zip[:6]))
+                    else:
+                        calls_left = max(0, MAX_MODEL_CALLS - model_calls)
+                        if calls_left > 0:
+                            messages.append({"role": "user", "content": _zip_passed_prompt(calls_left)})
+                        await session.log(f"zip check at call {model_calls}: ok")
             continue
 
         draft = (reply.content or "").strip()
@@ -236,6 +257,14 @@ async def solve(session, model: ModelClient | None = None) -> str:
             messages.append({"role": "user", "content": _missing_answer_prompt(parsed, session, missing_now)})
             await session.log(f"answer refused at call {model_calls}: missing={missing_now}")
             continue
+        # 2026-12-22 밤샘 3차: a submission archive that fails the member/format check is not
+        # final either. No refusal counter: each refusal costs one of the remaining model calls.
+        zip_now = _zip_problems(session)
+        if zip_now and not missing_now:
+            messages.append({"role": "assistant", "content": draft})
+            messages.append({"role": "user", "content": _zip_answer_prompt(zip_now, model_calls)})
+            await session.log(f"answer refused (zip incomplete) at call {model_calls}: " + "; ".join(zip_now[:6]))
+            continue
 
         verdict = constraints_module.check_constraints(text=draft)
         blocking = verdict.get("blocking", [])
@@ -262,6 +291,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
         draft = await _ask_for_summary(client, messages, session)
 
     draft = await _ensure_deliverables(client, messages, tools, session, parsed, draft, model_calls)
+    if _zip_problems(session) and stop_reason == "verified":
+        stop_reason = "submission_incomplete"
     return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error,
                          mcp)
 
@@ -317,6 +348,194 @@ async def _refresh_written(session, tools, parsed: dict) -> None:
                 session._remember(path)
             except Exception:
                 pass
+    await _refresh_zip_check(session, tools, parsed)
+
+
+def _zip_state(session) -> dict:
+    state = getattr(session, "_zip_state", None)
+    if not isinstance(state, dict):
+        state = {"checked": False, "problems": [], "report": {}}
+        try:
+            session._zip_state = state
+        except Exception:
+            pass
+    return state
+
+
+def _zip_problems(session) -> list[str]:
+    """Member/format problems of the submission archive; empty when it is complete or not checked."""
+    return list(_zip_state(session).get("problems") or [])
+
+
+def _required_zip_members(instruction: str, zip_paths: list[str]) -> dict[str, list[str]]:
+    """Files the instruction names (in backticks, bare file names) that must sit inside the archive.
+
+    2026-12-22 밤샘 3차: the instruction names `lateral_schedule.xlsx`, `diaphragm_plan.dxf`, ...
+    plus `task.md` (an input) and `output/submission.zip` (the archive itself). Bare names with a
+    file extension are the members; input housekeeping files and paths are ignored.
+    """
+    wanted: list[str] = []
+    for token in re.findall(r"`([^`\n]+)`", instruction or ""):
+        name = token.strip()
+        if not name or any(ch.isspace() for ch in name) or "/" in name or "\\" in name:
+            continue
+        lower = name.lower()
+        ext = lower.rsplit(".", 1)[-1] if "." in lower else ""
+        if ext not in ZIP_REQUIRED_MEMBER_EXTS or lower in ZIP_CHECK_SKIP_NAMES:
+            continue
+        if name not in wanted:
+            wanted.append(name)
+    return {path: list(wanted) for path in zip_paths} if wanted else {}
+
+
+_ZIP_CHECK_TEMPLATE = r'''
+import json, io, zipfile
+zip_path = __ZIP_PATH__
+members = __MEMBERS__
+res = {"zip": zip_path, "missing": [], "invalid": [], "members": {}}
+
+def check():
+    if not zipfile.is_zipfile(zip_path):
+        res["invalid"].append("not a zip archive")
+        return
+    z = zipfile.ZipFile(zip_path)
+    names = z.namelist()
+    for name in members:
+        cands = [n for n in names if n == name or n.endswith("/" + name)]
+        if not cands:
+            res["missing"].append(name)
+            continue
+        data = z.read(cands[0])
+        res["members"][name] = len(data)
+        if not data:
+            res["invalid"].append(name + ": empty file")
+            continue
+        low = name.lower()
+        if low.endswith((".xlsx", ".docx", ".pptx")):
+            inner = {"xlsx": "xl/workbook.xml", "docx": "word/document.xml", "pptx": "ppt/presentation.xml"}[low.rsplit(".", 1)[-1]]
+            try:
+                zz = zipfile.ZipFile(io.BytesIO(data))
+                if inner not in zz.namelist():
+                    res["invalid"].append(name + ": file missing " + inner)
+            except Exception:
+                res["invalid"].append(name + ": not a real workbook (File is not a zip file)")
+            else:
+                if low.endswith(".xlsx"):
+                    try:
+                        import openpyxl
+                        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                        if not wb.sheetnames:
+                            res["invalid"].append(name + ": workbook has no sheets")
+                    except ImportError:
+                        pass
+                    except Exception as exc:
+                        res["invalid"].append(name + ": workbook failed to open (" + str(exc)[:80] + ")")
+        elif low.endswith(".pdf"):
+            if data[:5] != b"%PDF-" or data.rstrip()[-5:] != b"%%EOF":
+                res["invalid"].append(name + ": not a valid PDF (header/trailer)")
+        elif low.endswith(".dxf"):
+            try:
+                import ezdxf
+                doc = ezdxf.read(io.StringIO(data.decode("utf-8", "replace")))
+                if doc.audit().has_errors:
+                    res["invalid"].append(name + ": DXF audit found errors")
+            except ImportError:
+                if b"SECTION" not in data:
+                    res["invalid"].append(name + ": not a DXF (no SECTION)")
+            except Exception as exc:
+                res["invalid"].append(name + ": not a valid DXF (" + str(exc)[:80] + ")")
+
+try:
+    check()
+except Exception as exc:
+    res["invalid"].append("zip check failed: " + str(exc)[:120])
+print("PLE_ZIP_CHECK=" + json.dumps(res, ensure_ascii=False))
+'''
+
+
+def _zip_check_script(path: str, members: list[str]) -> str:
+    return (_ZIP_CHECK_TEMPLATE.replace("__ZIP_PATH__", repr(path))
+            .replace("__MEMBERS__", repr(list(members))))
+
+
+def _extract_zip_check(result) -> dict | None:
+    if not isinstance(result, dict):
+        return None
+    text = str(result.get("output") or "")
+    for line in text.splitlines():
+        if line.strip().startswith(_ZIP_CHECK_MARKER):
+            try:
+                return json.loads(line.strip()[len(_ZIP_CHECK_MARKER):])
+            except ValueError:
+                return None
+    return None
+
+
+async def _refresh_zip_check(session, tools, parsed: dict) -> None:
+    """Check a written .zip deliverable against the members and formats its instruction names."""
+    state = _zip_state(session)
+    zip_paths = [path for path in parsed.get("deliverables", [])
+                 if str(path).lower().endswith(".zip") and _is_written(session, path)]
+    required = _required_zip_members(getattr(session, "instruction", "") or "", zip_paths)
+    if not zip_paths or not required:
+        state["checked"], state["problems"], state["report"] = False, [], {}
+        return
+    problems: list[str] = []
+    report: dict[str, dict] = {}
+    for path in zip_paths:
+        script = _zip_check_script(path, required.get(path) or [])
+        command = "python3 -c " + shlex.quote(script)
+        try:
+            result = await tools.run("exec", {"command": command, "timeout_sec": 120})
+        except Cancelled:
+            raise
+        except Exception as exc:
+            problems.append(f"{posixpath.basename(path)}: check could not run ({type(exc).__name__})")
+            continue
+        payload = _extract_zip_check(result)
+        if payload is None:
+            problems.append(f"{posixpath.basename(path)}: check returned no result")
+            continue
+        report[path] = payload
+        for name in payload.get("missing", []):
+            problems.append(f"{name} missing from {posixpath.basename(path)}")
+        for item in payload.get("invalid", []):
+            problems.append(str(item))
+    state["checked"] = True
+    state["report"] = report
+    state["problems"] = problems
+
+
+def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
+    left = max(0, MAX_MODEL_CALLS - model_calls)
+    return (
+        "SUBMISSION CHECK FAILED. The archive exists but is not a complete submission yet: "
+        + "; ".join(problems[:8])
+        + f". Fix every item now (you have {left} model calls left): put each missing file inside the "
+          "archive at its named path in the real format the task asks for — xlsx = openpyxl workbook "
+          "(not a CSV renamed to .xlsx), dxf = ezdxf drawing, pdf = reportlab/PDF, markdown/csv = text — "
+          "and rebuild the zip. Do not stop with a partial package."
+    )
+
+
+def _zip_passed_prompt(calls_left: int) -> str:
+    return (
+        "SUBMISSION CHECK PASSED: all required members are inside the archive and readable. "
+        f"You have {calls_left} model calls left: use them to check the numbers, complete the tables "
+        "and improve accuracy before your final answer."
+    )
+
+
+def _zip_answer_prompt(problems: list[str], model_calls: int) -> str:
+    left = max(0, MAX_MODEL_CALLS - model_calls)
+    return (
+        "That cannot be your final answer: the submission archive has not passed the submission check: "
+        + "; ".join(problems[:8])
+        + f". Fix these now — you still have {left} model calls. Put the missing files into the archive in "
+          "their real formats (openpyxl workbook for .xlsx, ezdxf for .dxf, PDF for .pdf) and rebuild it. "
+          "Do not answer with prose only."
+    )
+
 
 
 def _should_nudge_write(parsed: dict, session, model_calls: int, started_at: float) -> bool:
@@ -342,7 +561,7 @@ def _write_nudge(parsed: dict, session, model_calls: int) -> str:
 
 def _write_gate_active(parsed: dict, session, model_calls: int, started_at: float) -> bool:
     """TRUE when exploration must stop and the missing deliverable must be written now."""
-    if not _missing_deliverables(parsed, session):
+    if not _missing_deliverables(parsed, session) and not _zip_problems(session):
         return False
     if WRITE_GATE_CALL > 0 and model_calls >= WRITE_GATE_CALL:
         return True
@@ -363,6 +582,16 @@ def _gate_tools(schemas: list[dict]) -> list[dict]:
 
 def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
     missing = _missing_deliverables(parsed, session)
+    if not missing:
+        problems = _zip_problems(session)
+        return (
+            f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and the "
+            f"submission archive is still incomplete: {'; '.join(problems[:8])}. From now on you can only "
+            "use write_file, exec, calculate, convert_units, check_constraints and lookup_reference. "
+            "Fix every item RIGHT NOW: create the missing member files with write_file (text) or exec + "
+            "python3 (openpyxl workbook, ezdxf drawing, PDF), put them inside the archive at its named "
+            "path, and rebuild the zip. Do not answer with prose only."
+        )
     return (
         f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and these named "
         f"deliverables still do not exist: {', '.join(missing[:5])}. From now on you can only use "
@@ -478,21 +707,27 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
     the .zip with exec + python3), and only write-capable tools are offered (no more reading).
     """
     missing = _missing_deliverables(parsed, session)
-    if not missing or _out_of_time(session):
+    if (not missing and not _zip_problems(session)) or _out_of_time(session):
         return answer
     messages.append({"role": "assistant", "content": answer or "(no answer yet)"})
     offered = _gate_tools(tools.schemas()) or tools.schemas()
     for attempt in range(max(1, ENSURE_EXTRA_CALLS)):
-        messages.append({
-            "role": "user",
-            "content": (
+        problems = _zip_problems(session)
+        if missing:
+            content = (
                 "The task names these deliverables that do not exist yet: "
                 + ", ".join(missing[:5])
                 + ". Create them now — write_file for text files; for an archive (.zip) write the member files "
                   "with write_file and build the zip at the exact path with exec + python3 (zipfile) — then "
                   "reply with a one-paragraph summary."
-            ),
-        })
+            )
+        else:
+            content = (
+                "The submission archive is still incomplete: " + "; ".join(problems[:8])
+                + ". Fix every item now — create the missing member files in their real formats and rebuild "
+                  "the archive at its exact path with exec + python3 (zipfile) — then reply with a one-paragraph summary."
+            )
+        messages.append({"role": "user", "content": content})
         try:
             reply = await client.chat(messages, offered)
         except (ModelError, Cancelled):
@@ -521,7 +756,7 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
             answer = summary
         await _refresh_written(session, tools, parsed)
         missing = _missing_deliverables(parsed, session)
-        if not missing:
+        if not missing and not _zip_problems(session):
             break
     if missing:
         # Last resort: package files the model did write next to a missing .zip deliverable.
@@ -583,6 +818,11 @@ def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_r
     missing = [path for path in parsed["deliverables"] if not _is_written(session, path)]
     if missing:
         parts.append("Deliverables not written: " + ", ".join(missing[:5]))
+    zip_issues = _zip_problems(session)
+    if zip_issues:
+        parts.append("Submission check: FAILED — " + "; ".join(zip_issues[:8]))
+    elif _zip_state(session).get("checked"):
+        parts.append("Submission check: ok")
     parts.append(f"Verification: {stop_reason}; reflection rounds: {reflections}; model calls: {model_calls}.")
     if parsed["missing"]["no_named_deliverable_path"] and not session.written:
         parts.append("Note: the task did not name a deliverable path and no file was written.")

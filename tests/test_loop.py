@@ -346,5 +346,93 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Deliverables not written", final)
 
 
+class ZipFakeSession(FakeSession):
+    """FakeSession whose exec answers the harness's own submission zip check."""
+
+    def __init__(self, instruction, workdir="/app"):
+        super().__init__(instruction, workdir)
+        self.zip_checks = []
+        self.zip_check_count = 0
+
+    async def exec(self, command, timeout_sec=120):
+        if "PLE_ZIP_CHECK" in command:
+            self.executed += 1
+            self.zip_check_count += 1
+            payload = self.zip_checks.pop(0) if self.zip_checks else {"zip": "", "missing": [], "invalid": [], "members": {}}
+            return {"exit_code": 0, "output": "PLE_ZIP_CHECK=" + json.dumps(payload),
+                    "truncated": False, "timed_out": False}
+        return await super().exec(command, timeout_sec=timeout_sec)
+
+
+class ZipSubmissionTest(unittest.IsolatedAsyncioTestCase):
+    INSTRUCTION = (
+        "You are working in `/app/proj`. Read `task.md` first.\n"
+        "Write the final deliverable to `/app/proj/output/submission.zip`.\n"
+        "The archive must contain `report.md` and `table.csv`."
+    )
+
+    def test_required_zip_members_come_from_bare_backticked_names(self):
+        import harness as harness_module
+        self.assertEqual(
+            harness_module._required_zip_members(self.INSTRUCTION, ["/app/proj/output/submission.zip"]),
+            {"/app/proj/output/submission.zip": ["report.md", "table.csv"]},
+        )
+
+    async def test_incomplete_archive_is_refused_and_checked_again(self):
+        """2026-12-22 밤샘 3차: the probe marked 2/5 zip as present and the loop accepted 'verified'.
+        A zip that fails the member/format check keeps the gate closed and its prose answer is refused."""
+        import harness as harness_module
+        old_gate = harness_module.WRITE_GATE_CALL
+        harness_module.WRITE_GATE_CALL = 1
+        try:
+            session = ZipFakeSession(self.INSTRUCTION)
+            session.zip_checks = [
+                {"zip": "/app/proj/output/submission.zip", "missing": ["table.csv"],
+                 "invalid": [], "members": {"report.md": 12}},
+                {"zip": "/app/proj/output/submission.zip", "missing": [], "invalid": [],
+                 "members": {"report.md": 12, "table.csv": 20}},
+            ]
+            model = ScriptedModel([
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK")], finish_reason="tool_calls"),
+                Reply(content="I made a first version of the archive."),
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK2")], finish_reason="tool_calls"),
+                Reply(content="Completed and checked the archive."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.WRITE_GATE_CALL = old_gate
+        self.assertEqual(session.zip_check_count, 2)
+        third = " ".join(str(m.get("content", "")) for m in model.calls[2])
+        self.assertIn("table.csv", third)
+        self.assertIn("That cannot be your final answer", third)
+        self.assertNotIn("read_file", model.tool_lists[1])
+        self.assertNotIn("read_file", model.tool_lists[2])
+        self.assertIn("Submission check: ok", final)
+
+    async def test_gate_log_and_final_message_show_submission_failure(self):
+        import harness as harness_module
+        old_calls = harness_module.MAX_MODEL_CALLS
+        harness_module.MAX_MODEL_CALLS = 2
+        try:
+            session = ZipFakeSession(self.INSTRUCTION)
+            failing = {"zip": "/app/proj/output/submission.zip", "missing": ["table.csv"],
+                       "invalid": ["report.md: empty file"], "members": {"report.md": 0}}
+            session.zip_checks = [dict(failing) for _ in range(4)]
+            model = ScriptedModel([
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK")], finish_reason="tool_calls"),
+                Reply(content="First version only."),
+                Reply(content="Still incomplete."),
+                Reply(content="Still incomplete."),
+                Reply(content="Still incomplete."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS = old_calls
+        self.assertIn("Submission check: FAILED", final)
+        self.assertIn("table.csv", final)
+        self.assertTrue(any("zip check" in entry for entry in session.logs))
+
+
+
 if __name__ == "__main__":
     unittest.main()
