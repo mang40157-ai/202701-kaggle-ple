@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
+import re
 import shlex
 import time
 
@@ -45,6 +47,13 @@ TASK_TIME_CAP_SEC = env_int("PLE_TASK_TIME_CAP_SEC", 0)
 FORCE_WRITE_CALLS_LEFT = env_int("PLE_FORCE_WRITE_CALLS_LEFT", 6)
 FORCE_WRITE_TIME_LEFT = env_int("PLE_FORCE_WRITE_TIME_LEFT", 600)
 ENSURE_EXTRA_CALLS = env_int("PLE_ENSURE_EXTRA_CALLS", 3)
+# 2026-12-22 밤샘 2차(0점: 40콜 중 19회만 도구호출·전부 탐색, write_file 0회, ensure 3회도 실패):
+# 탐색→작성 전환 게이트. 남은 딜리버러블이 비어 있으면 이 콜 수(또는 경과 초)부터 write 계열 도구만 노출한다.
+WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 12)
+WRITE_GATE_SEC = env_int("PLE_WRITE_GATE_SEC", 1500)
+WRITE_GATE_TOOLS = frozenset({"write_file", "exec", "calculate", "convert_units", "check_constraints", "lookup_reference"})
+MAX_ANSWER_REFUSALS = env_int("PLE_MAX_ANSWER_REFUSALS", 2)
+_PROJECT_ROOT_RE = re.compile(r"You are working in `(/[^`\n]+)`")
 
 SYSTEM_PROMPT = """You are an engineering agent solving one long-horizon task from a benchmark of \
 structural, civil, electrical and mechanical engineering problems. You work inside the task's own \
@@ -69,8 +78,13 @@ not in the material, say it is unconfirmed instead of inventing a clause, a tabl
 - Check force and moment closure and the sign convention before you finalize: pass the sums to \
 `check_constraints` with `equilibrium`.
 - Write every deliverable as a real file at the path the task names, in a format the grader can \
-read (plain text, CSV, JSON, YAML, DOCX, XLSX, PPTX, PDF). Relative paths resolve against the \
-task workdir.
+read (plain text, CSV, JSON, YAML, DOCX, XLSX, PPTX, PDF). Use the exact absolute path listed \
+under Named deliverables. Relative paths resolve against the task root (the project directory).
+- Create a first COMPLETE version of every named deliverable within your first 8 model calls, \
+before you have read every document: `write_file` for text files, and for an archive (.zip) \
+build it with `exec` + python3 (zipfile) and leave it at the exact path. Then improve it in \
+place with the remaining calls. Never spend more than six consecutive calls reading without \
+writing a deliverable.
 - Do not repeat a listing, a search or a command you already ran: reuse what the earlier result showed. \
 If a tool result says it was truncated, narrow the next call (grep, head, a specific path) instead of \
 re-running it whole.
@@ -84,14 +98,19 @@ from scratch.
 calling tools, not by restating yourself."""
 
 
-def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None) -> str:
+def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None,
+                 project_root: str | None = None) -> str:
     limits = session.limits or {}
     budget = limits.get("agent_timeout_sec")
     budget_text = f"{int(budget)} seconds of task time" if isinstance(budget, (int, float)) else "no fixed limit"
     mcp_text = mcp.catalog_text() if mcp is not None else "none"
+    root = project_root or session.workdir
+    named = parsed.get("deliverables") or []
     return (
         f"Task instruction:\n{session.instruction.strip()}\n\n"
-        f"Workdir: {session.workdir}\n"
+        f"Task root: {root} (the shell starts here and relative paths resolve here)\n"
+        f"Session workdir: {session.workdir}\n"
+        f"Named deliverables (write to these exact paths): {', '.join(named) if named else 'none named'}\n"
         f"Time budget: {budget_text}\n"
         f"MCP servers and their tools:\n{mcp_text}\n\n"
         f"Initial listing:\n{survey['listing']}\n\n"
@@ -106,17 +125,19 @@ async def solve(session, model: ModelClient | None = None) -> str:
     """Runs one task and returns the final message to send with `done`."""
     client = model or ModelClient(session)
     mcp = await _start_mcp(session)
-    tools = ToolRunner(session, mcp=mcp)
+    project_root = _project_root(session.instruction, session.workdir)
+    tools = ToolRunner(session, mcp=mcp, project_root=project_root)
     started_at = time.monotonic()
-    await session.log(f"harness start: session={session.session_id or 'unknown'} workdir={session.workdir}")
+    await session.log(f"harness start: session={session.session_id or 'unknown'} workdir={session.workdir} root={project_root}")
 
     survey = await tools.survey()
     parsed = parse_module.parse_input(session.instruction)
+    parsed["deliverables"] = _resolve_deliverables(parsed.get("deliverables") or [], project_root)
     tools.default_paths = _document_candidates(survey["files"], parsed["deliverables"])
 
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": _user_prompt(session, survey, parsed, mcp)},
+        {"role": "user", "content": _user_prompt(session, survey, parsed, mcp, project_root)},
     ]
 
     model_calls = 0
@@ -128,17 +149,27 @@ async def solve(session, model: ModelClient | None = None) -> str:
     stop_reason = "budget"
     last_error = ""
     last_write_nudge = -99
+    gate_announced = False
+    refused_answers = 0
 
     while model_calls < MAX_MODEL_CALLS:
         if _out_of_time(session) or _past_task_cap(started_at):
             stop_reason = "time"
             break
-        if (_should_nudge_write(parsed, session, model_calls, started_at)
+        gate = _write_gate_active(parsed, session, model_calls, started_at)
+        if gate and not gate_announced:
+            messages.append({"role": "user", "content": _gate_prompt(parsed, session, model_calls)})
+            gate_announced = True
+            await session.log(f"write gate ON at call {model_calls}: tools={sorted(WRITE_GATE_TOOLS)} "
+                              f"missing={_missing_deliverables(parsed, session)}")
+        elif (not gate and _should_nudge_write(parsed, session, model_calls, started_at)
                 and model_calls - last_write_nudge >= 3):
             messages.append({"role": "user", "content": _write_nudge(parsed, session, model_calls)})
             last_write_nudge = model_calls
+            await session.log(f"write nudge at call {model_calls}: missing={_missing_deliverables(parsed, session)}")
+        offered = _gate_tools(tools.schemas()) if gate else tools.schemas()
         try:
-            reply = await client.chat(messages, tools.schemas())
+            reply = await client.chat(messages, offered)
         except Cancelled:
             raise
         except ModelError as exc:
@@ -148,6 +179,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
             break
         model_calls += 1
         await _report_usage(session, client.model, reply)
+        await _log_call(session, f"call {model_calls}", reply, gate=gate)
 
         if reply.tool_calls:
             messages.append(reply.as_assistant_message())
@@ -158,6 +190,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
                 rounds += 1
                 arguments, error = dump_tool_arguments(call.arguments)
                 if error:
+                    await session.log(f"bad arguments for {call.name} at call {model_calls}: {error[:120]}")
                     result = {"ok": False, "error": "bad_arguments", "message": error}
                 else:
                     result = await tools.run(call.name, arguments)
@@ -166,7 +199,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     "tool_call_id": call.id,
                     "content": to_json(result),
                 })
-            await _refresh_written(session, tools, parsed)
+            if any(call.name in ("exec", "write_file") for call in reply.tool_calls):
+                await _refresh_written(session, tools, parsed)
             continue
 
         draft = (reply.content or "").strip()
@@ -192,6 +226,15 @@ async def solve(session, model: ModelClient | None = None) -> str:
             continue
         if not draft:
             messages.append({"role": "user", "content": "Your last message was empty. Either call a tool or write the final answer."})
+            continue
+
+        # 2026-12-22: an answer that leaves a named deliverable missing is not a final answer.
+        missing_now = _missing_deliverables(parsed, session)
+        if missing_now and refused_answers < MAX_ANSWER_REFUSALS:
+            refused_answers += 1
+            messages.append({"role": "assistant", "content": draft})
+            messages.append({"role": "user", "content": _missing_answer_prompt(parsed, session, missing_now)})
+            await session.log(f"answer refused at call {model_calls}: missing={missing_now}")
             continue
 
         verdict = constraints_module.check_constraints(text=draft)
@@ -297,6 +340,85 @@ def _write_nudge(parsed: dict, session, model_calls: int) -> str:
               "Do not keep exploring.")
 
 
+def _write_gate_active(parsed: dict, session, model_calls: int, started_at: float) -> bool:
+    """TRUE when exploration must stop and the missing deliverable must be written now."""
+    if not _missing_deliverables(parsed, session):
+        return False
+    if WRITE_GATE_CALL > 0 and model_calls >= WRITE_GATE_CALL:
+        return True
+    if WRITE_GATE_SEC > 0 and (time.monotonic() - started_at) >= WRITE_GATE_SEC:
+        return True
+    return False
+
+
+def _gate_tools(schemas: list[dict]) -> list[dict]:
+    """Only the tools that can create or finish a deliverable."""
+    kept = []
+    for schema in schemas:
+        name = (schema.get("function") or {}).get("name")
+        if name in WRITE_GATE_TOOLS:
+            kept.append(schema)
+    return kept
+
+
+def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
+    missing = _missing_deliverables(parsed, session)
+    return (
+        f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and these named "
+        f"deliverables still do not exist: {', '.join(missing[:5])}. From now on you can only use "
+        "write_file, exec, calculate, convert_units, check_constraints and lookup_reference. Create a first "
+        "COMPLETE version RIGHT NOW in this next reply: write_file for each text file (CSV, JSON, Markdown), "
+        "and for an archive (.zip) write its member files with write_file under a folder next to the zip, "
+        "then build the zip at the exact path with exec + python3 (zipfile). After the file exists you may "
+        "read and improve it. Do not answer with prose only."
+    )
+
+
+def _missing_answer_prompt(parsed: dict, session, missing: list[str]) -> str:
+    return (
+        "That cannot be your final answer: these named deliverables do not exist yet: "
+        + ", ".join(missing[:5])
+        + ". Create them now — write_file for text files; for an archive (.zip) write the member files and "
+          "build it with exec + python3 (zipfile) at the exact path — then reply with a short summary. "
+          "An answer without the file scores zero."
+    )
+
+
+async def _log_call(session, label: str, reply, gate: bool = False) -> None:
+    """One line per model call: what came back (finish reason, tools, sizes) for the next analysis."""
+    names = [call.name for call in (reply.tool_calls or [])]
+    tail = " [gated]" if gate else ""
+    try:
+        await session.log(
+            f"model {label}{tail}: finish={reply.finish_reason or '?'} tools={names or 'none'} "
+            f"text_chars={len(reply.content or '')} in={reply.input_tokens} out={reply.output_tokens}"
+        )
+    except Exception:
+        pass
+
+
+def _project_root(instruction: str, workdir: str) -> str:
+    """The project directory the task tells the agent it is working in (inside the session workdir)."""
+    wd = posixpath.normpath(workdir or "/")
+    match = _PROJECT_ROOT_RE.search(instruction or "")
+    if match:
+        root = posixpath.normpath(match.group(1).strip())
+        if root != wd and (wd == "/" or root.startswith(wd.rstrip("/") + "/")):
+            return root
+    return wd
+
+
+def _resolve_deliverables(deliverables: list[str], project_root: str) -> list[str]:
+    """Named deliverables as absolute paths from the task root."""
+    resolved: list[str] = []
+    for path in deliverables:
+        fixed = posixpath.normpath(path) if path.startswith("/") else posixpath.normpath(
+            posixpath.join(project_root or "/", path))
+        if fixed not in resolved:
+            resolved.append(fixed)
+    return resolved
+
+
 def _improved(previous: dict, current: dict) -> bool:
     """True when the new draft has fewer blocking violations and no new kind."""
     before = previous.get("blocking", [])
@@ -352,35 +474,46 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
     Runs regardless of model_calls (2026-12-21 fix: a task that spent all 30 calls exploring
     skipped this block because model_calls >= MAX_MODEL_CALLS and ended with no files at all).
     Up to ENSURE_EXTRA_CALLS calls outside the normal budget, only while task time remains.
+    2026-12-22 fix: every tool call is executed (not only write_file — the model was told to build
+    the .zip with exec + python3), and only write-capable tools are offered (no more reading).
     """
     missing = _missing_deliverables(parsed, session)
     if not missing or _out_of_time(session):
         return answer
     messages.append({"role": "assistant", "content": answer or "(no answer yet)"})
-    for _attempt in range(max(1, ENSURE_EXTRA_CALLS)):
+    offered = _gate_tools(tools.schemas()) or tools.schemas()
+    for attempt in range(max(1, ENSURE_EXTRA_CALLS)):
         messages.append({
             "role": "user",
             "content": (
                 "The task names these deliverables that do not exist yet: "
                 + ", ".join(missing[:5])
-                + ". Create them now — write_file for text files; for an archive (.zip) build it with exec + "
-                  "python3 (zipfile) at the exact path — then reply with a one-paragraph summary."
+                + ". Create them now — write_file for text files; for an archive (.zip) write the member files "
+                  "with write_file and build the zip at the exact path with exec + python3 (zipfile) — then "
+                  "reply with a one-paragraph summary."
             ),
         })
         try:
-            reply = await client.chat(messages, tools.schemas())
+            reply = await client.chat(messages, offered)
         except (ModelError, Cancelled):
             break
         await _report_usage(session, client.model, reply)
+        await _log_call(session, f"ensure {attempt + 1}", reply, gate=True)
         if reply.tool_calls:
             messages.append(reply.as_assistant_message())
             for call in reply.tool_calls:
-                if call.name != "write_file":
+                if call.name not in ("write_file", "exec"):
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": to_json({"ok": False, "error": "not_allowed_in_ensure",
+                                                         "message": "only write_file and exec are allowed now"})})
                     continue
                 arguments, error = dump_tool_arguments(call.arguments)
                 if error:
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": to_json({"ok": False, "error": "bad_arguments", "message": error})})
                     continue
-                await tools.run(call.name, arguments)
+                result = await tools.run(call.name, arguments)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": to_json(result)})
         else:
             messages.append({"role": "assistant", "content": reply.content or "(empty)"})
         summary = (reply.content or "").strip()
@@ -390,7 +523,54 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
         missing = _missing_deliverables(parsed, session)
         if not missing:
             break
+    if missing:
+        # Last resort: package files the model did write next to a missing .zip deliverable.
+        # The harness adds no content of its own: it only zips model-written files.
+        await _package_zip_from_sibling_files(tools, session, parsed)
     return answer
+
+
+def _zip_helper(path: str, directory: str) -> str:
+    """A python3 one-liner that zips the files under `directory` into `path` (no content created)."""
+    script = (
+        "import os, zipfile; d = %r; out = %r; "
+        "files = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs]; "
+        "files = [f for f in files if os.path.abspath(f) != os.path.abspath(out)]; "
+        "assert files, 'no files to package'; "
+        "z = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); "
+        "[z.write(f, os.path.relpath(f, d)) for f in files]; z.close(); "
+        "print('packed', len(files))") % (directory, path)
+    return "mkdir -p %s && python3 -c %s" % (shlex.quote(posixpath.dirname(path)), shlex.quote(script))
+
+
+async def _package_zip_from_sibling_files(tools: ToolRunner, session, parsed: dict) -> None:
+    """If a missing deliverable is a .zip and files exist in its folder, zip exactly those files."""
+    for path in _missing_deliverables(parsed, session):
+        if not path.lower().endswith(".zip"):
+            continue
+        directory = posixpath.dirname(path)
+        candidate_dirs = [directory]
+        root = getattr(tools, "project_root", None) or session.workdir
+        for extra in (posixpath.join(root, "output"), posixpath.join(session.workdir or "/", "output")):
+            if extra not in candidate_dirs:
+                candidate_dirs.append(extra)
+        for candidate in candidate_dirs:
+            check = ("test -d %s && find %s -type f ! -name %s | head -1"
+                     % (shlex.quote(candidate), shlex.quote(candidate), shlex.quote(posixpath.basename(path))))
+            try:
+                probe = await tools.run("exec", {"command": check, "timeout_sec": 30})
+            except Exception:
+                continue
+            if not probe.get("ok") or not str(probe.get("output") or "").strip():
+                continue
+            try:
+                packed = await tools.run("exec", {"command": _zip_helper(path, candidate), "timeout_sec": 120})
+            except Exception:
+                continue
+            await session.log(f"package zip {path} from {candidate}: ok={packed.get('ok')}")
+            await _refresh_written(session, tools, parsed)
+            if not _missing_deliverables(parsed, session):
+                return
 
 
 def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_reason: str,
@@ -422,6 +602,14 @@ def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_r
 def _is_written(session, path: str) -> bool:
     if path in session.written:
         return True
+    norm = posixpath.normpath(path)
+    for written in session.written:
+        if posixpath.normpath(written) == norm:
+            return True
+        if written and norm.endswith("/" + written.lstrip("/")) and "/" in written.lstrip("/"):
+            return True
+        if norm and written.endswith("/" + norm.lstrip("/")):
+            return True
     if path.startswith("/"):
         return False
     return any(written.endswith("/" + path) or written == path for written in session.written)

@@ -68,9 +68,11 @@ class ScriptedModel:
         self.model = "test-model"
         self.script = list(script)
         self.calls = []
+        self.tool_lists = []
 
     async def chat(self, messages, tools=None, **kwargs):
         self.calls.append([dict(message) for message in messages])
+        self.tool_lists.append([(t.get("function") or {}).get("name") for t in (tools or [])])
         if not self.script:
             raise AssertionError("the harness called the model more often than the script allows")
         step = self.script.pop(0)
@@ -148,10 +150,15 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         model = ScriptedModel([
             Reply(content="The analysis is complete."),
             Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+            Reply(content="Wrote /app/report.md."),
         ])
         final = await solve(session, model)
         self.assertIn("/app/report.md", session.written)
         self.assertIn("Files written: /app/report.md", final)
+        # the prose answer without the deliverable was refused, not accepted as the final answer
+        refused = " ".join(str(m.get("content", "")) for m in model.calls[1])
+        self.assertIn("cannot be your final answer", refused)
+        self.assertIn("Verification: verified", final)
 
     async def test_relative_deliverable_counts_as_written(self):
         session = FakeSession(
@@ -268,6 +275,75 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Create them NOW", third_call_messages)
         self.assertIn("write_file", third_call_messages)
         self.assertIn("/app/report.md", third_call_messages)
+
+    async def test_write_gate_limits_tools_after_gate_call(self):
+        """2026-12-22: 40 calls with 19 tool calls and no write_file — after the gate call only
+        write-capable tools are offered while the named deliverable is missing."""
+        import harness as harness_module
+        old_gate = harness_module.WRITE_GATE_CALL
+        harness_module.WRITE_GATE_CALL = 1
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            model = ScriptedModel([
+                Reply(tool_calls=[ToolCall(id="c1", name="exec", arguments=json.dumps({"command": "ls"}))],
+                      finish_reason="tool_calls"),
+                Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+                Reply(content="Wrote /app/report.md."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.WRITE_GATE_CALL = old_gate
+        self.assertIn("read_file", model.tool_lists[0])
+        self.assertNotIn("read_file", model.tool_lists[1])
+        self.assertNotIn("list_files", model.tool_lists[1])
+        self.assertIn("write_file", model.tool_lists[1])
+        self.assertIn("exec", model.tool_lists[1])
+        second_call_messages = " ".join(str(m.get("content", "")) for m in model.calls[1])
+        self.assertIn("STOP EXPLORING", second_call_messages)
+        self.assertIn("Files written: /app/report.md", final)
+
+    async def test_ensure_runs_exec_build_calls(self):
+        """The forced round used to execute write_file only and silently dropped the exec + python3
+        zipfile call the harness itself tells the model to make."""
+        import harness as harness_module
+        old_calls, old_ensure = harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS
+        harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = 1, 2
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            model = ScriptedModel([
+                Reply(tool_calls=[ToolCall(id="c1", name="exec", arguments=json.dumps({"command": "ls"}))],
+                      finish_reason="tool_calls"),
+                Reply(content="Explored only."),
+                Reply(tool_calls=[ToolCall(id="build1", name="exec",
+                                           arguments=json.dumps({"command": "python3 make_zip.py"}))],
+                      finish_reason="tool_calls"),
+                Reply(content="Built the zip."),
+            ])
+            await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = old_calls, old_ensure
+        fourth_call = model.calls[3]
+        self.assertTrue(any(m.get("tool_call_id") == "build1" for m in fourth_call if m.get("role") == "tool"))
+        self.assertGreaterEqual(session.executed, 2)
+        self.assertNotIn("read_file", model.tool_lists[2])
+        self.assertIn("write_file", model.tool_lists[2])
+
+    async def test_project_root_resolves_relative_deliverable_path(self):
+        """session workdir /app but the task says "You are working in /app/proj" and names
+        output/submission.zip relative to it: a relative write must land under the project root."""
+        session = FakeSession(
+            "You are working in `/app/proj`. Read the documents there first. "
+            "Write the final deliverable to `output/submission.zip`.",
+            workdir="/app",
+        )
+        model = ScriptedModel([
+            Reply(tool_calls=[write_call("output/submission.zip", "PK")], finish_reason="tool_calls"),
+            Reply(content="Wrote output/submission.zip."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("/app/proj/output/submission.zip", session.files)
+        self.assertIn("Files written: /app/proj/output/submission.zip", final)
+        self.assertNotIn("Deliverables not written", final)
 
 
 if __name__ == "__main__":

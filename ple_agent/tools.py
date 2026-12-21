@@ -317,12 +317,34 @@ class ToolRunner:
     """Executes tool calls and records what happened for the final message."""
 
     def __init__(self, session: Any, default_paths: list[str] | None = None,
-                 mcp: McpClient | None = None):
+                 mcp: McpClient | None = None, project_root: str | None = None):
         self.session = session
         self.default_paths = list(default_paths or [])
         self.mcp = mcp
+        self.project_root = project_root or getattr(session, "workdir", "/") or "/"
         self.calls: list[str] = []
         self.errors: list[str] = []
+
+    def _resolve(self, path: str) -> str:
+        """Relative paths resolve against the task root (the project directory the task names).
+
+        2026-12-22: session workdir is /filesystem but the task says "You are working in
+        /filesystem/<project>" and names output/submission.zip relative to it. Writing
+        output/... to /filesystem/output/ never reached the grader's path.
+        """
+        if not path:
+            return path
+        if path.startswith("/"):
+            return path
+        return posixpath.normpath(posixpath.join(self.project_root or "/", path))
+
+    def _in_root(self, command: str) -> str:
+        """Runs a shell command from the task root so relative paths match the file tools."""
+        root = self.project_root
+        workdir = getattr(self.session, "workdir", None) or "/"
+        if root and root != workdir:
+            return "cd " + _shell_quote(root) + " && " + command
+        return command
 
     def schemas(self) -> list[dict[str, Any]]:
         """The tool schemas for this task's model calls."""
@@ -363,7 +385,7 @@ class ToolRunner:
             return {"ok": False, "error": "empty_command", "message": "command is required"}
         guard.check_command(command)
         timeout = int(args.get("timeout_sec") or 120)
-        result = await self.session.exec(command, timeout_sec=timeout)
+        result = await self.session.exec(self._in_root(command), timeout_sec=timeout)
         output = result["output"]
         clipped = len(output) > MAX_TOOL_RESULT_CHARS
         if clipped:
@@ -378,7 +400,7 @@ class ToolRunner:
         return payload
 
     async def _tool_read_file(self, args: dict[str, Any]) -> dict[str, Any]:
-        path = str(args.get("path") or "").strip()
+        path = self._resolve(str(args.get("path") or "").strip())
         if not path:
             return {"ok": False, "error": "missing_path", "message": "path is required"}
         guard.check_path(path, self.session.workdir, tool="read_file")
@@ -399,7 +421,7 @@ class ToolRunner:
         return payload
 
     async def _tool_write_file(self, args: dict[str, Any]) -> dict[str, Any]:
-        path = str(args.get("path") or "").strip()
+        path = self._resolve(str(args.get("path") or "").strip())
         if not path:
             return {"ok": False, "error": "missing_path", "message": "path is required"}
         content = args.get("content")
@@ -410,7 +432,7 @@ class ToolRunner:
         return {"ok": True, "path": path, "bytes": size}
 
     async def _tool_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
-        path = str(args.get("path") or self.session.workdir or ".")
+        path = self._resolve(str(args.get("path") or "").strip() or ".")
         guard.check_path(path, self.session.workdir, tool="list_files")
         depth = max(1, min(int(args.get("depth") or 2), 4))
         command = (
@@ -422,7 +444,7 @@ class ToolRunner:
 
     async def _tool_parse_input(self, args: dict[str, Any]) -> dict[str, Any]:
         text = args.get("text")
-        path = str(args.get("path") or "").strip()
+        path = self._resolve(str(args.get("path") or "").strip())
         if not text and path:
             guard.check_path(path, self.session.workdir, tool="parse_input")
             if binary_extension(path):
@@ -467,6 +489,7 @@ class ToolRunner:
         hits: list[dict[str, Any]] = []
         searched: list[str] = []
         for path in list(paths)[:MAX_LOOKUP_FILES]:
+            path = self._resolve(str(path))
             try:
                 guard.check_path(str(path), self.session.workdir, tool="lookup_reference")
                 if binary_extension(str(path)):
@@ -569,7 +592,7 @@ class ToolRunner:
         listing = ""
         try:
             result = await self.session.exec(
-                "pwd; echo ---; ls -la; echo ---; find . -maxdepth 3 -type f -printf '%s\\t%p\\n' 2>/dev/null | head -200",
+                self._in_root("pwd; echo ---; ls -la; echo ---; find . -maxdepth 3 -type f -printf '%s\\t%p\\n' 2>/dev/null | head -200"),
                 timeout_sec=60,
             )
             listing = result["output"]

@@ -57,7 +57,12 @@ class _FakeSession:
 
     async def read_text(self, path, max_bytes=2_000_000):
         self.read_text_calls.append(path)
-        return self.files[path]
+        if path in self.files:
+            return self.files[path]
+        for key, value in self.files.items():
+            if path.endswith("/" + key):
+                return value
+        raise KeyError(path)
 
     async def exec(self, command, timeout_sec=120):
         return {"exit_code": 0, "output": "", "truncated": False, "timed_out": False}
