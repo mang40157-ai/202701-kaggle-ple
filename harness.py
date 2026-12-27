@@ -49,7 +49,10 @@ FORCE_WRITE_TIME_LEFT = env_int("PLE_FORCE_WRITE_TIME_LEFT", 600)
 ENSURE_EXTRA_CALLS = env_int("PLE_ENSURE_EXTRA_CALLS", 3)
 # 2026-12-22 밤샘 2차(0점: 40콜 중 19회만 도구호출·전부 탐색, write_file 0회, ensure 3회도 실패):
 # 탐색→작성 전환 게이트. 남은 딜리버러블이 비어 있으면 이 콜 수(또는 경과 초)부터 write 계열 도구만 노출한다.
-WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 12)
+# 2026-12-27 P0-4b: P0-3 smoke ran the gate from call 12 and wrote only 4 of 7 members (calls 14-17)
+# before the 32k context ran out. Start the gate at call 8 so the first headers land while there is
+# still room to fill and fix them.
+WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 8)
 WRITE_GATE_SEC = env_int("PLE_WRITE_GATE_SEC", 1500)
 WRITE_GATE_TOOLS = frozenset({"write_file", "exec", "calculate", "convert_units", "check_constraints", "lookup_reference"})
 MAX_ANSWER_REFUSALS = env_int("PLE_MAX_ANSWER_REFUSALS", 2)
@@ -852,7 +855,10 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
             "use write_file, exec, calculate, convert_units, check_constraints and lookup_reference. "
             "Fix every item RIGHT NOW: create the missing member files with write_file (text) or exec + "
             "python3 (openpyxl workbook, ezdxf drawing, PDF), put them inside the archive at its named "
-            "path, and rebuild the zip. Do not answer with prose only."
+            "path, and rebuild the zip. Do not answer with prose only. First write only the schema the "
+            "instructions name for each deliverable (CSV header row, JSON keys, section headings), then "
+            "fill in the values you computed; copy rented unit IDs exactly as written in the task documents "
+            "(e.g. `FS-1200-A`, not `FS-1200`)."
         )
     return (
         f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and these named "
@@ -861,7 +867,10 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
         "COMPLETE version RIGHT NOW in this next reply: write_file for each text file (CSV, JSON, Markdown), "
         "and for an archive (.zip) write its member files with write_file under a folder next to the zip, "
         "then build the zip at the exact path with exec + python3 (zipfile). After the file exists you may "
-        "read and improve it. Do not answer with prose only."
+        "read and improve it. Do not answer with prose only. First write only the schema the instructions "
+        "name for each deliverable (CSV header row, JSON keys, section headings), then fill in the values "
+        "you computed; copy rented unit IDs exactly as written in the task documents (e.g. `FS-1200-A`, "
+        "not `FS-1200`)."
     )
 
 

@@ -32,7 +32,11 @@ from . import units as unit_table
 from .mcp import McpClient, McpError
 from .protocol import Cancelled, TaskError
 
-MAX_TOOL_RESULT_CHARS = 12_000
+# 2026-12-27 P0-4a: P0-3 smoke call 10 printed one large exec result and call 11 carried +5,130
+# input tokens; with the proxy's NUM_CTX 32,768 the context was exhausted at call 20 (32,136 in,
+# 629 out cut by length). Cap every tool result at 4,500 chars (head + tail kept) so the context
+# lasts through the write-and-fix steps that follow the write gate.
+MAX_TOOL_RESULT_CHARS = 4_500
 MAX_LOOKUP_FILES = 4
 MAX_LOOKUP_BYTES = 1_000_000
 
@@ -394,8 +398,9 @@ class ToolRunner:
         if clipped or result["truncated"]:
             payload["output_truncated"] = True
             payload["note"] = (
-                "output was cut for length; do not re-run the same command. Narrow it (grep, head, "
-                "a specific path) or write the full output to a file and read that file."
+                "output was cut for length; do not re-run the same command. Print only the rows/columns "
+                "you need (grep, head, the csv module, a cell range) — or write the full output to a file "
+                "and print only a short summary of it."
             )
         return payload
 
@@ -414,8 +419,9 @@ class ToolRunner:
         if len(text) > MAX_TOOL_RESULT_CHARS:
             payload["output_truncated"] = True
             payload["note"] = (
-                "file is longer than one tool result: read it in parts with exec (sed -n '1,200p', "
-                "or grep for the section you need) rather than asking for it whole again."
+                "file is longer than one tool result (head and tail kept, middle cut): do not ask for it "
+                "whole again. Print only the lines/columns you need with exec (grep -n, sed -n 'START,ENDp'), "
+                "or parse it with python3 and save the full output to a file and print a short summary."
             )
         payload["content"] = _clip(text, MAX_TOOL_RESULT_CHARS - 1000)
         return payload

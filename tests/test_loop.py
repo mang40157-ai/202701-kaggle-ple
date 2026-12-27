@@ -715,5 +715,103 @@ class ZipTextGateTest(unittest.TestCase):
         self.assertIn("Replace every `--`/blank skeleton row", fix)
 
 
+class ContextCapAndGateTest(unittest.IsolatedAsyncioTestCase):
+    """P0-4: the P0-3 smoke spent +5,130 input tokens on one exec result at call 11 and reached
+    32,136/32,768 input tokens at call 20 (output cut at 629). The write gate opened at call 12
+    and only 4 of the 7 zip members were written before the context ran out."""
+
+    def test_tool_result_cap_is_4500_chars(self):
+        self.assertEqual(MAX_TOOL_RESULT_CHARS, 4_500)
+
+    async def test_long_exec_output_keeps_head_and_tail_within_the_cap(self):
+        session = FakeSession("Inspect the logs.")
+        long_output = "HEAD-MARKER-" + "h" * 80 + "x" * (MAX_TOOL_RESULT_CHARS * 3) + "t" * 80 + "-TAIL-MARKER"
+
+        async def noisy_exec(command, timeout_sec=120):
+            return {"exit_code": 0, "output": long_output, "truncated": False, "timed_out": False}
+
+        session.exec = noisy_exec
+        model = ScriptedModel([
+            Reply(tool_calls=[ToolCall(id="call_1", name="exec", arguments=json.dumps({"command": "cat big.log"}))]),
+            Reply(content="Done."),
+        ])
+        await solve(session, model)
+        tool_message = [m for m in model.calls[-1] if m.get("role") == "tool"][0]["content"]
+        self.assertLessEqual(len(tool_message), MAX_TOOL_RESULT_CHARS)
+        self.assertIn("output_truncated", tool_message)
+        self.assertIn("HEAD-MARKER-", tool_message)
+        self.assertIn("-TAIL-MARKER", tool_message)
+        self.assertIn("Print only the rows/columns", tool_message)
+        self.assertIn("short summary", tool_message)
+
+    async def test_long_read_file_is_capped_and_says_how_to_read_a_part(self):
+        session = FakeSession("Read the manual.")
+        session.files["/app/manual.md"] = "START-MARK " + "y" * (MAX_TOOL_RESULT_CHARS * 4) + " END-MARK"
+        model = ScriptedModel([
+            Reply(tool_calls=[ToolCall(id="r1", name="read_file", arguments=json.dumps({"path": "/app/manual.md"}))]),
+            Reply(content="Done."),
+        ])
+        await solve(session, model)
+        tool_message = [m for m in model.calls[-1] if m.get("role") == "tool"][0]["content"]
+        self.assertLessEqual(len(tool_message), MAX_TOOL_RESULT_CHARS)
+        self.assertIn("output_truncated", tool_message)
+        self.assertIn("START-MARK", tool_message)
+        self.assertIn("END-MARK", tool_message)
+        self.assertIn("grep -n", tool_message)
+        self.assertIn("short summary", tool_message)
+
+    def test_to_json_truncates_above_the_cap_and_keeps_both_ends(self):
+        from ple_agent.tools import to_json
+
+        text = to_json({"ok": True, "output": "A" * 3000 + "B" * 3000, "note": "END-NOTE"})
+        self.assertLessEqual(len(text), MAX_TOOL_RESULT_CHARS + 100)
+        self.assertTrue(text.startswith('{"ok": true'))
+        self.assertIn("END-NOTE", text)
+        self.assertIn("json truncated", text)
+
+    def test_write_gate_turns_on_at_call_8_by_default(self):
+        import os
+        import time
+        import harness
+
+        if "PLE_WRITE_GATE_CALL" in os.environ:
+            self.skipTest("PLE_WRITE_GATE_CALL set in the environment")
+        self.assertEqual(harness.WRITE_GATE_CALL, 8)
+        parsed = {"deliverables": ["/app/report.md"]}
+        session = FakeSession("Write the report to /app/report.md.")
+        old_sec = harness.WRITE_GATE_SEC
+        harness.WRITE_GATE_SEC = 0
+        try:
+            self.assertFalse(harness._write_gate_active(parsed, session, 7, time.monotonic()))
+            self.assertTrue(harness._write_gate_active(parsed, session, 8, time.monotonic()))
+        finally:
+            harness.WRITE_GATE_SEC = old_sec
+
+    def test_gate_prompt_asks_for_the_schema_first_and_exact_unit_ids(self):
+        import harness
+        from ple_agent.parse import parse_input
+
+        instruction = "Write the final report to /app/report.md."
+        parsed = parse_input(instruction)
+        session = FakeSession(instruction)
+        missing_prompt = harness._gate_prompt(parsed, session, 8)
+        self.assertIn("STOP EXPLORING", missing_prompt)
+        self.assertIn("CSV header row", missing_prompt)
+        self.assertIn("then fill in the values", missing_prompt)
+        self.assertIn("FS-1200-A", missing_prompt)
+        self.assertIn("exactly as written in the task documents", missing_prompt)
+
+        zip_instruction = "Write the archive to /app/output/submission.zip."
+        zip_parsed = parse_input(zip_instruction)
+        self.assertIn("/app/output/submission.zip", zip_parsed["deliverables"])
+        zip_session = FakeSession(zip_instruction)
+        zip_session.written.append("/app/output/submission.zip")
+        zip_session._zip_state = {"checked": True, "problems": ["flush_plan.csv missing"], "report": {}}
+        zip_prompt = harness._gate_prompt(zip_parsed, zip_session, 8)
+        self.assertIn("submission archive is still incomplete", zip_prompt)
+        self.assertIn("then fill in the values", zip_prompt)
+        self.assertIn("FS-1200-A", zip_prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
