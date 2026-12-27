@@ -17,6 +17,7 @@ Nothing leaves this machine: the model is Ollama on 127.0.0.1, cost $0.
 """
 
 import json
+import os
 import pathlib
 import sys
 import time
@@ -31,6 +32,10 @@ MODEL_NAME = "gemma-4-26b"          # the name submission.yaml asks the proxy fo
 NUM_CTX = 32768
 TAG = sys.argv[1] if len(sys.argv) > 1 else "gemma4:26b"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 4000
+# 2026-12-27: gemma4:26b has thinking on by default in Ollama; thinking alone can eat the
+# whole max_tokens budget, leaving content "" and finish_reason "stop" (the harness then
+# loops on empty replies). Default thinking OFF here; PLE_PROXY_THINK=1 turns it back on.
+THINK_DEFAULT = str(os.environ.get("PLE_PROXY_THINK", "0")).strip().lower() not in ("", "0", "false", "off", "no")
 
 
 def key() -> str:
@@ -82,6 +87,15 @@ def to_openai(result: dict) -> dict:
         out["tool_calls"] = calls
         out["content"] = message.get("content") or ""
     done = bool(result.get("done"))
+    done_reason = str(result.get("done_reason") or "")
+    if calls:
+        finish = "tool_calls"
+    elif done_reason == "length":
+        finish = "length"
+    elif done:
+        finish = "stop"
+    else:
+        finish = "length"
     return {
         "id": "chatcmpl-" + uuid.uuid4().hex[:24],
         "object": "chat.completion",
@@ -90,7 +104,7 @@ def to_openai(result: dict) -> dict:
         "choices": [{
             "index": 0,
             "message": out,
-            "finish_reason": "tool_calls" if calls else ("stop" if done else "length"),
+            "finish_reason": finish,
         }],
         "usage": {
             "prompt_tokens": result.get("prompt_eval_count") or 0,
@@ -137,8 +151,13 @@ class Handler(BaseHTTPRequestHandler):
         limit = body.get("max_tokens") or body.get("max_completion_tokens")
         if limit:
             options["num_predict"] = int(limit)
+        think = body.get("think")
+        if think is None and str(body.get("reasoning_effort") or "").strip().lower() in ("none", "off", "false", "0"):
+            think = False
+        if think is None:
+            think = THINK_DEFAULT
         request = {"model": TAG, "messages": to_ollama(body.get("messages") or []),
-                   "stream": False, "options": options}
+                   "stream": False, "options": options, "think": bool(think)}
         if body.get("tools"):
             request["tools"] = body["tools"]
         if body.get("response_format"):

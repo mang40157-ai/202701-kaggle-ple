@@ -74,6 +74,48 @@ class OutputCapTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.calls[0]["tool_choice"], "auto")
 
 
+class EmptyCappedReplyTest(unittest.IsolatedAsyncioTestCase):
+    """Run 6 (cooling-water-flush-plan): 18 of 37 replies came back finish=stop, no content,
+    no tool call, out=1600 — thinking ate the cap and the gateway said "stop"."""
+
+    async def asyncSetUp(self):
+        self.saved = os.environ.get("PLE_MAX_OUTPUT_TOKENS")
+        os.environ["PLE_MAX_OUTPUT_TOKENS"] = "1600"
+
+    async def asyncTearDown(self):
+        if self.saved is None:
+            os.environ.pop("PLE_MAX_OUTPUT_TOKENS", None)
+        else:
+            os.environ["PLE_MAX_OUTPUT_TOKENS"] = self.saved
+
+    async def _reply(self, content: str, completion: int, finish: str):
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        message=SimpleNamespace(content=content, tool_calls=None),
+                        finish_reason=finish,
+                    )],
+                    usage=SimpleNamespace(prompt_tokens=10, completion_tokens=completion,
+                                          prompt_tokens_details=None),
+                )
+        client = ModelClient()
+        client._client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        return await client.chat([{"role": "user", "content": "hi"}])
+
+    async def test_empty_stop_at_the_cap_becomes_length(self):
+        reply = await self._reply("", 1600, "stop")
+        self.assertEqual(reply.finish_reason, "length")
+
+    async def test_empty_stop_below_the_cap_stays_stop(self):
+        reply = await self._reply("", 12, "stop")
+        self.assertEqual(reply.finish_reason, "stop")
+
+    async def test_non_empty_stop_at_the_cap_stays_stop(self):
+        reply = await self._reply("answer", 1600, "stop")
+        self.assertEqual(reply.finish_reason, "stop")
+
+
 class ToolArgumentTest(unittest.TestCase):
     def test_arguments_must_be_a_json_object(self):
         self.assertEqual(dump_tool_arguments('{"a": 1}'), ({"a": 1}, ""))

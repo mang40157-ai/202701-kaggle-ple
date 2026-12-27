@@ -181,12 +181,21 @@ def _to_reply(response: Any, attempt: int) -> Reply:
         ))
     usage = getattr(response, "usage", None)
     details = getattr(usage, "prompt_tokens_details", None) if usage else None
+    output_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+    finish_reason = str(getattr(choice, "finish_reason", "") or "")
+    # 2026-12-27: a thinking model can spend the whole output cap on hidden reasoning; some
+    # gateways still report finish_reason "stop" with empty content and no tool call (run 6:
+    # 18 of 37 calls ended `finish=stop tools=none text_chars=0 out=1600`). Treat that reply
+    # as capped ("length") so the loop's stop-writing guidance fires instead of an empty loop.
+    cap = _output_cap()
+    if finish_reason == "stop" and not content.strip() and not tool_calls and cap and output_tokens >= cap:
+        finish_reason = "length"
     return Reply(
         content=content,
         tool_calls=tool_calls,
-        finish_reason=str(getattr(choice, "finish_reason", "") or ""),
+        finish_reason=finish_reason,
         input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
-        output_tokens=int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0,
+        output_tokens=output_tokens,
         cache_read_tokens=int(getattr(details, "cached_tokens", 0) or 0) if details else 0,
         assistant_message={},
         attempts=attempt,

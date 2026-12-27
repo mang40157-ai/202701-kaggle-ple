@@ -1,0 +1,49 @@
+"""Local Ollama proxy: the OpenAI response must keep Ollama's done_reason.
+
+Run 6 (cooling-water-flush-plan) showed 18 of 37 replies as `finish=stop tools=none
+text_chars=0 out=1600`: gemma4:26b spent the whole max_tokens budget on thinking and
+Ollama answered done_reason="length", but the proxy turned every done reply into "stop".
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "local"))
+_saved_argv = sys.argv
+sys.argv = [sys.argv[0]]  # the proxy reads TAG/PORT from argv at import time
+try:
+    import ollama_proxy as proxy  # noqa: E402
+finally:
+    sys.argv = _saved_argv
+
+
+class DoneReasonTest(unittest.TestCase):
+    def test_length_is_forwarded(self):
+        out = proxy.to_openai({
+            "done": True, "done_reason": "length",
+            "message": {"content": "", "thinking": "long chain"},
+            "prompt_eval_count": 10, "eval_count": 1600,
+        })
+        self.assertEqual(out["choices"][0]["finish_reason"], "length")
+        self.assertEqual(out["usage"]["completion_tokens"], 1600)
+
+    def test_stop_stays_stop(self):
+        out = proxy.to_openai({
+            "done": True, "done_reason": "stop", "message": {"content": "answer"},
+            "prompt_eval_count": 10, "eval_count": 3,
+        })
+        self.assertEqual(out["choices"][0]["finish_reason"], "stop")
+
+    def test_tool_calls_stay_tool_calls(self):
+        out = proxy.to_openai({
+            "done": True, "done_reason": "stop",
+            "message": {"content": "", "tool_calls": [{"function": {"name": "exec", "arguments": {"command": "ls"}}}]},
+        })
+        self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
+
+
+if __name__ == "__main__":
+    unittest.main()
