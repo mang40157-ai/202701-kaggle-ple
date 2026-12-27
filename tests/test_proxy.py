@@ -44,6 +44,22 @@ class DoneReasonTest(unittest.TestCase):
         })
         self.assertEqual(out["choices"][0]["finish_reason"], "tool_calls")
 
+    def test_length_wins_over_tool_calls(self):
+        """P0-2: smoke call 6 was a tool call cut at the output cap; the proxy reported
+        finish=tool_calls (length lost) so the harness executed the half-written heredoc."""
+        out = proxy.to_openai({
+            "done": True, "done_reason": "length",
+            "message": {"content": "", "tool_calls": [
+                {"function": {"name": "exec", "arguments": {"command": "python3 - <<'PY'\nimport openpyxl"}}},
+            ]},
+            "prompt_eval_count": 100, "eval_count": 1600,
+        })
+        choice = out["choices"][0]
+        self.assertEqual(choice["finish_reason"], "length")
+        # the partial call stays visible so the harness can log what was cut
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "exec")
+        self.assertEqual(out["usage"]["completion_tokens"], 1600)
+
 
 if __name__ == "__main__":
     unittest.main()

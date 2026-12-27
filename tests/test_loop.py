@@ -235,6 +235,52 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
         await solve(session, model)
         second_nudge = [m for m in model.calls[2] if m.get("role") == "user"][-1]["content"]
         self.assertIn("must be one tool call", second_nudge)
+
+    async def test_truncated_tool_call_is_blocked_and_asks_to_split(self):
+        """P0-2: smoke call 6 was an exec heredoc cut at the 1,600-token cap. A length reply
+        that carries a partial tool call must not run and must not become a tool exchange."""
+        session = FakeSession("Write the report to /app/out.txt.")
+        cut = ToolCall(id="cut1", name="write_file",
+                       arguments=json.dumps({"path": "/app/out.txt", "content": "# Report\n" + "x" * 50}))
+        model = ScriptedModel([
+            Reply(tool_calls=[cut], finish_reason="length", output_tokens=1600),
+            Reply(tool_calls=[write_call("/app/out.txt", "real content\n")], finish_reason="tool_calls"),
+            Reply(content="Wrote /app/out.txt."),
+        ])
+        final = await solve(session, model)
+        second_call = model.calls[1]
+        self.assertFalse(any(m.get("role") == "tool" and m.get("tool_call_id") == "cut1"
+                             for m in second_call))
+        nudge = [m for m in second_call if m.get("role") == "user"][-1]["content"]
+        self.assertIn("hit the output limit", nudge)
+        self.assertIn("NOT executed", nudge)
+        self.assertIn("write_file", nudge)
+        self.assertIn("append=true", nudge)
+        self.assertTrue(any("truncated tool call blocked at call 1" in entry for entry in session.logs))
+        self.assertEqual(session.files["/app/out.txt"], "real content\n")
+        self.assertIn("Verification: verified", final)
+
+    async def test_ensure_blocks_a_truncated_tool_call(self):
+        import harness as harness_module
+        old_calls, old_ensure = harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS
+        harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = 1, 2
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            cut = ToolCall(id="cut9", name="write_file",
+                           arguments=json.dumps({"path": "/app/report.md", "content": "CUT"}))
+            model = ScriptedModel([
+                Reply(content="Explored only."),
+                Reply(tool_calls=[cut], finish_reason="length", output_tokens=1600),
+                Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+                Reply(content="Wrote /app/report.md."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = old_calls, old_ensure
+        self.assertEqual(session.files.get("/app/report.md"), "# Report\n")
+        self.assertIn("truncated tool call blocked at ensure 1", " ".join(session.logs))
+        self.assertIn("Files written: /app/report.md", final)
+
     async def test_deliverable_is_forced_after_the_call_budget_is_spent(self):
         """2026-12-21: 30 calls of exploration hit MAX_MODEL_CALLS and the old guard skipped the
         forced write round, so both measured dev tasks ended with no file (ERR_NO_SUBMISSION)."""
@@ -540,7 +586,76 @@ class ZipSubmissionTest(unittest.IsolatedAsyncioTestCase):
             bad = check(bad_zip)
         self.assertEqual(good["invalid"], [])
         self.assertTrue(any("placeholder" in x for x in bad["invalid"]))
+class ZipTextGateTest(unittest.TestCase):
+    """P0-2: the smoke zip passed with 25-byte dummies (`header1,header2`,
+    `{"status": "placeholder"}`, `# MOP`) because the content gate looked at xlsx cells only."""
 
+    GOOD = {
+        "flush_plan.csv": ("station,flow_m3_per_h,pressure_drop_kpa,status\n"
+                           "CW-01,12.5,45.2,accepted\nCW-02,11.8,44.9,accepted\nCW-03,13.1,46.0,accepted\n"),
+        "resources.json": ('{"resources": [{"id": "P-101", "type": "pump", "rated_kw": 7.5}, '
+                           '{"id": "T-201", "type": "tank", "volume_m3": 12.0}]}'),
+        "MOP.md": ("# Method of Operation\n\n"
+                   "1. Open the isolation valve on the cooling water supply and confirm the flow rate reaches 12.5 m3/h.\n"
+                   "2. Flush the loop for 30 minutes until the conductivity falls below 20 uS/cm.\n"
+                   "3. Record the pressure drop at every station and sign the acceptance sheet.\n"),
+    }
+
+    def _check(self, files: dict):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_smoke_dummy_files_are_rejected(self):
+        result = self._check({
+            "flush_plan.csv": "header1,header2\nval1,val2",
+            "resources.json": '{"status": "placeholder"}',
+            "MOP.md": "# MOP",
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("flush_plan.csv", joined)
+        self.assertIn("resources.json", joined)
+        self.assertIn("MOP.md", joined)
+
+    def test_real_text_files_pass(self):
+        self.assertEqual(self._check(self.GOOD)["invalid"], [])
+
+    def test_placeholder_cells_and_invalid_json_are_rejected(self):
+        result = self._check({
+            "flush_plan.csv": ("station,flow_m3_per_h,pressure_drop_kpa\n"
+                               "CW-01,TBD,45.2\nCW-02,11.8,44.9\nCW-03,13.1,46.0\n"),
+            "resources.json": "{status: ok}",
+            "MOP.md": self.GOOD["MOP.md"],
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("flush_plan.csv", joined)
+        self.assertIn("TBD", joined)
+        self.assertIn("not valid JSON", joined)
+
+    def test_csv_needs_two_data_rows_and_markdown_needs_body(self):
+        result = self._check({
+            "flush_plan.csv": "station,flow_m3_per_h\nCW-01,12.5\n",
+            "MOP.md": "# MOP\n\nshort",
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("at least 2 data rows", joined)
+        self.assertIn("too short", joined)
 
 
 if __name__ == "__main__":

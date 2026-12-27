@@ -88,10 +88,14 @@ def to_openai(result: dict) -> dict:
         out["content"] = message.get("content") or ""
     done = bool(result.get("done"))
     done_reason = str(result.get("done_reason") or "")
-    if calls:
-        finish = "tool_calls"
-    elif done_reason == "length":
+    # 2026-12-27 P0-2: a reply cut at the output cap can still carry the beginning of a tool
+    # call. done_reason="length" wins over "tool_calls" so the harness blocks the half-written
+    # call instead of executing it (smoke run: cut-off exec heredoc -> Ollama 500 on the next
+    # call). The partial call stays in the message so the harness can see what was cut.
+    if done_reason == "length":
         finish = "length"
+    elif calls:
+        finish = "tool_calls"
     elif done:
         finish = "stop"
     else:

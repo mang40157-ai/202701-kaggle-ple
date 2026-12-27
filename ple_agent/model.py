@@ -19,6 +19,17 @@ import httpx
 from openai import AsyncOpenAI
 
 MAX_ATTEMPTS = 4
+# 2026-12-27 P0-2: the local Ollama server returned 500 four times in a row ("gemma4 tool call
+# parsing failed") because the same deterministic prompt at temperature 0 reproduced the same
+# malformed tool call. A server-error retry now raises the temperature a little and, while
+# tools are offered, adds one short recovery instruction instead of replaying the request.
+RETRY_TEMPERATURE_STEP = 0.2
+MAX_RETRY_TEMPERATURE = 0.8
+SERVER_RETRY_GUIDANCE = (
+    "Your previous reply could not be used (the model server returned an error while handling "
+    "it). Reply again with ONE short, valid tool call. Keep commands and file writes short: "
+    "split long files with write_file (append=true) and keep every exec command or heredoc short."
+)
 BASE_TIMEOUT_SEC = 900.0
 CONNECT_TIMEOUT_SEC = 30.0
 # A local open-weight model will happily write a 9,000-token monologue when asked for a
@@ -80,6 +91,14 @@ def model_name() -> str:
     return api.rsplit("/", 1)[-1] if api else "gemma-4-26b"
 
 
+def retry_temperature(temperature: float, attempt: int) -> float:
+    """The temperature for a server-error retry: attempt 1 keeps the caller's value unchanged."""
+    if attempt <= 1:
+        return temperature
+    base = max(0.0, float(temperature or 0.0))
+    return round(min(MAX_RETRY_TEMPERATURE, base + RETRY_TEMPERATURE_STEP * (attempt - 1)), 2)
+
+
 class ModelClient:
     def __init__(self, session: Any = None):
         self.session = session
@@ -119,9 +138,18 @@ class ModelClient:
                 left = self.session.time_left()
                 if left is not None and left < 60:
                     raise ModelError("no task time left for another model call", retryable=False)
+            call_kwargs = kwargs
+            if attempt > 1 and last_error is not None and (last_error.status or 0) >= 500:
+                call_kwargs = dict(kwargs)
+                call_kwargs["temperature"] = retry_temperature(temperature, attempt)
+                if tools:
+                    # A copy: the loop's own message list must not keep the retry hint.
+                    call_kwargs["messages"] = list(messages) + [
+                        {"role": "user", "content": SERVER_RETRY_GUIDANCE}
+                    ]
             try:
                 response = await asyncio.wait_for(
-                    self._client.chat.completions.create(**kwargs), timeout=self._timeout_for_call()
+                    self._client.chat.completions.create(**call_kwargs), timeout=self._timeout_for_call()
                 )
             except asyncio.TimeoutError:
                 last_error = ModelError("model call timed out", retryable=True)

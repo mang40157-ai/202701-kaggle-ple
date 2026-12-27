@@ -165,6 +165,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     refused_answers = 0
     last_tool_error = ""
     tool_error_repeat = 0
+    truncated_tool_rounds = 0
 
     while model_calls < MAX_MODEL_CALLS:
         if _out_of_time(session) or _past_task_cap(started_at):
@@ -195,7 +196,25 @@ async def solve(session, model: ModelClient | None = None) -> str:
         await _report_usage(session, client.model, reply)
         await _log_call(session, f"call {model_calls}", reply, gate=gate)
 
+        if reply.tool_calls and reply.finish_reason == "length":
+            # 2026-12-27 P0-2: the reply was cut off at the output cap in the middle of a tool
+            # call. Executing the half-written call (smoke run: a cut-off exec heredoc) put a
+            # malformed tool exchange in the conversation and Ollama answered 500
+            # ("gemma4 tool call parsing failed") four times in a row. Do not run it and do not
+            # append the broken assistant tool_calls message: tell the model to split the work.
+            truncated_tool_rounds += 1
+            names = [call.name for call in reply.tool_calls]
+            messages.append({"role": "assistant", "content": (reply.content or "").strip() or "(tool call cut off)"})
+            messages.append({"role": "user",
+                             "content": _truncated_tool_call_prompt(names, truncated_tool_rounds)})
+            await session.log(
+                f"truncated tool call blocked at call {model_calls}: tools={names} "
+                f"out={reply.output_tokens} text_chars={len(reply.content or '')}"
+            )
+            continue
+
         if reply.tool_calls:
+            truncated_tool_rounds = 0
             messages.append(reply.as_assistant_message())
             rounds = 0
             tool_error_sig = ""
@@ -418,10 +437,77 @@ def _required_zip_members(instruction: str, zip_paths: list[str]) -> dict[str, l
 
 
 _ZIP_CHECK_TEMPLATE = r'''
-import json, io, zipfile
+import csv, json, io, re, zipfile
 zip_path = __ZIP_PATH__
 members = __MEMBERS__
 res = {"zip": zip_path, "missing": [], "invalid": [], "members": {}}
+
+_PLACEHOLDER_RE = re.compile(r"(placeholder|lorem ipsum|dummy|your content here|example data)")
+_WORD_RE = re.compile(r"\b(tbd|tba|todo)\b")
+_BARE_DUMMY_RE = re.compile(r"(header|col|column|field|val|value|row|data|example|item|entry)[ _-]?\d+")
+
+def _placeholder_hit(val):
+    v = str(val).strip().lower()
+    if not v:
+        return False
+    if _PLACEHOLDER_RE.search(v) or _WORD_RE.search(v):
+        return True
+    return bool(_BARE_DUMMY_RE.fullmatch(v))
+
+def _text_problem(name, low, txt):
+    """P0-2: csv/json/md/txt/yaml members need real content, not 25-byte dummy rows."""
+    if low.endswith(".csv"):
+        rows = [r for r in csv.reader(io.StringIO(txt)) if any(str(c).strip() for c in r)]
+        if len(rows) < 3:
+            return name + ": CSV needs a header row and at least 2 data rows (found " + str(len(rows)) + " row(s))"
+        if max(len(r) for r in rows) < 2:
+            return name + ": CSV has fewer than 2 columns"
+        for r in rows:
+            for c in r:
+                if _placeholder_hit(c):
+                    return name + ": placeholder/dummy value in CSV: " + str(c)[:40]
+        return None
+    if low.endswith(".json"):
+        try:
+            obj = json.loads(txt)
+        except Exception as exc:
+            return name + ": not valid JSON (" + str(exc)[:60] + ")"
+        leaves = []
+
+        def _walk(o):
+            if isinstance(o, dict):
+                for k in o:
+                    _walk(o[k])
+            elif isinstance(o, list):
+                for v in o:
+                    _walk(v)
+            else:
+                leaves.append(o)
+
+        _walk(obj)
+        if not leaves or (len(leaves) < 2 and len(txt.strip()) < 80):
+            return name + ": JSON has too little content (dummy/placeholder)"
+        for leaf in leaves:
+            if _placeholder_hit(leaf):
+                return name + ": placeholder value in JSON: " + str(leaf)[:40]
+        return None
+    if low.endswith((".md", ".txt")):
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        body = "\n".join(lines)
+        if len(body) < 120 or len(lines) < 3:
+            return name + ": too short to be a real document (" + str(len(body)) + " chars, " + str(len(lines)) + " line(s))"
+        if _PLACEHOLDER_RE.search(body.lower()) or _WORD_RE.search(body.lower()):
+            return name + ": placeholder text in document"
+        return None
+    if low.endswith((".yaml", ".yml")):
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        body = "\n".join(lines)
+        if len(body) < 80 or len(lines) < 3:
+            return name + ": too short to be a real YAML file (" + str(len(body)) + " chars, " + str(len(lines)) + " line(s))"
+        if _PLACEHOLDER_RE.search(body.lower()) or _WORD_RE.search(body.lower()):
+            return name + ": placeholder text in YAML"
+        return None
+    return None
 
 def check():
     if not zipfile.is_zipfile(zip_path):
@@ -512,6 +598,10 @@ def check():
                     res["invalid"].append(name + ": not a DXF (no SECTION)")
             except Exception as exc:
                 res["invalid"].append(name + ": not a valid DXF (" + str(exc)[:80] + ")")
+        elif low.endswith((".csv", ".json", ".md", ".txt", ".yaml", ".yml")):
+            problem = _text_problem(name, low, data.decode("utf-8", "replace"))
+            if problem:
+                res["invalid"].append(problem)
 
 try:
     check()
@@ -632,6 +722,19 @@ def _zip_answer_prompt(problems: list[str], model_calls: int) -> str:
           "Do not answer with prose only."
     )
 
+
+
+def _truncated_tool_call_prompt(names: list[str] | None = None, repeat: int = 1) -> str:
+    """Recovery guidance when the output cap cut a tool call in the middle (never executed)."""
+    used = ", ".join(names or []) or "a tool"
+    again = " Your tool call was cut off again — " if repeat >= 2 else " "
+    return (
+        f"Your last reply hit the output limit in the middle of a tool call ({used}) and was cut off." + again
+        + "The incomplete tool call was NOT executed. Do not resend it as one long call: split the work into "
+        "short calls — write the file in parts with write_file (append=true for every later part, each part "
+        "a few dozen lines), keep every exec command or heredoc short (under ~15 lines), and run it as a "
+        "separate short call afterwards."
+    )
 
 
 def _should_nudge_write(parsed: dict, session, model_calls: int, started_at: float) -> bool:
@@ -830,6 +933,14 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
             break
         await _report_usage(session, client.model, reply)
         await _log_call(session, f"ensure {attempt + 1}", reply, gate=True)
+        if reply.tool_calls and reply.finish_reason == "length":
+            names = [call.name for call in reply.tool_calls]
+            messages.append({"role": "assistant", "content": (reply.content or "").strip() or "(tool call cut off)"})
+            messages.append({"role": "user", "content": _truncated_tool_call_prompt(names, 2)})
+            await session.log(
+                f"truncated tool call blocked at ensure {attempt + 1}: tools={names} out={reply.output_tokens}"
+            )
+            continue
         if reply.tool_calls:
             messages.append(reply.as_assistant_message())
             for call in reply.tool_calls:

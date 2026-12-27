@@ -6,6 +6,7 @@ import asyncio
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import ple_agent.model as model_module
 from ple_agent.model import ModelClient, Reply, dump_tool_arguments
@@ -122,6 +123,83 @@ class ToolArgumentTest(unittest.TestCase):
         self.assertEqual(dump_tool_arguments(""), ({}, ""))
         self.assertIsNone(dump_tool_arguments("[1, 2]")[0])
         self.assertIsNone(dump_tool_arguments("{oops")[0])
+
+
+class _ServerError(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"HTTP {status}")
+        self.status_code = status
+
+
+def _ok_response():
+    return SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="done", tool_calls=None),
+            finish_reason="stop",
+        )],
+        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2, prompt_tokens_details=None),
+    )
+
+
+class ServerErrorRetryTest(unittest.IsolatedAsyncioTestCase):
+    """P0-2: the smoke run got Ollama 500 ('gemma4 tool call parsing failed') four times in a
+    row because the same temperature-0 prompt reproduced the same malformed tool call."""
+
+    async def _chat(self, failures: list[int], tools=None):
+        calls = []
+
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) <= len(failures):
+                    raise _ServerError(failures[len(calls) - 1])
+                return _ok_response()
+
+        client = ModelClient()
+        client._client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+        messages = [{"role": "user", "content": "hi"}]
+        error = None
+        reply = None
+        with patch("ple_agent.model.asyncio.sleep", new=AsyncMock()):
+            try:
+                reply = await client.chat(messages, tools=tools)
+            except model_module.ModelError as exc:
+                error = exc
+        return reply, calls, messages, error
+
+    async def test_500_retry_raises_temperature_and_adds_guidance(self):
+        tools = [{"type": "function", "function": {"name": "exec"}}]
+        reply, calls, messages, error = await self._chat([500], tools=tools)
+        self.assertIsNone(error)
+        self.assertEqual(reply.attempts, 2)
+        self.assertEqual(calls[0]["temperature"], 0.0)
+        self.assertEqual(calls[1]["temperature"], 0.2)
+        self.assertEqual(len(calls[0]["messages"]), 1)
+        self.assertEqual(len(calls[1]["messages"]), 2)
+        self.assertIn("ONE short, valid tool call", calls[1]["messages"][-1]["content"])
+        # the loop's own message list never keeps the retry hint
+        self.assertEqual(len(messages), 1)
+
+    async def test_consecutive_500s_step_the_temperature_up(self):
+        tools = [{"type": "function", "function": {"name": "exec"}}]
+        reply, calls, _, error = await self._chat([500, 500, 500, 500], tools=tools)
+        self.assertIsNone(reply)
+        self.assertIsNotNone(error)
+        self.assertIn("500", str(error))
+        self.assertEqual([call["temperature"] for call in calls], [0.0, 0.2, 0.4, 0.6])
+
+    async def test_429_retry_keeps_the_same_request(self):
+        tools = [{"type": "function", "function": {"name": "exec"}}]
+        reply, calls, _, error = await self._chat([429], tools=tools)
+        self.assertIsNone(error)
+        self.assertEqual(calls[1]["temperature"], 0.0)
+        self.assertEqual(len(calls[1]["messages"]), 1)
+
+    async def test_server_error_without_tools_only_changes_temperature(self):
+        reply, calls, _, error = await self._chat([502])
+        self.assertIsNone(error)
+        self.assertEqual(calls[1]["temperature"], 0.2)
+        self.assertEqual(len(calls[1]["messages"]), 1)
 
 
 if __name__ == "__main__":
