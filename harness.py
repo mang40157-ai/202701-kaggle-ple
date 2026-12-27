@@ -32,7 +32,8 @@ import time
 from ple_agent import constraints as constraints_module
 from ple_agent import parse as parse_module
 from ple_agent.mcp import McpClient
-from ple_agent.model import ModelClient, ModelError, dump_tool_arguments
+from ple_agent.model import (ModelClient, ModelError, context_window, dump_tool_arguments,
+                             guarded_output_cap)
 from ple_agent.protocol import Cancelled, TaskError
 from ple_agent.tools import ToolRunner, env_int, to_json
 
@@ -56,6 +57,11 @@ WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 8)
 WRITE_GATE_SEC = env_int("PLE_WRITE_GATE_SEC", 1500)
 WRITE_GATE_TOOLS = frozenset({"write_file", "exec", "calculate", "convert_units", "check_constraints", "lookup_reference"})
 MAX_ANSWER_REFUSALS = env_int("PLE_MAX_ANSWER_REFUSALS", 2)
+# 2026-12-28 P0-5b: once fewer than this many tokens remain in the context window (measured on the
+# last reply's input tokens), tell the model to stop running big exec heredocs and only patch
+# deliverables with short write_file calls. The output cap for the next call is already shrunk by
+# ple_agent.model.guarded_output_cap (from 28,000 input tokens on, floor 512).
+LOW_CONTEXT_REMAINING = env_int("PLE_LOW_CONTEXT_REMAINING", 3000)
 # 2026-12-22 밤샘 3차(wind-diaphragm-shear: 369초·17콜 만에 5개 중 2개만 든 zip을 "verified"로 수락해 0점):
 # zip 딜리버러블이 생기면 지시문이 백틱으로 명시한 필수 멤버를 zip 내부에서 대조하고 형식까지 검사한다.
 ZIP_REQUIRED_MEMBER_EXTS = ("xlsx", "xls", "dxf", "pdf", "docx", "pptx", "md", "csv", "json", "txt", "yaml", "yml")
@@ -169,6 +175,9 @@ async def solve(session, model: ModelClient | None = None) -> str:
     last_tool_error = ""
     tool_error_repeat = 0
     truncated_tool_rounds = 0
+    last_input_tokens = 0
+    last_output_tokens = 0
+    low_context_announced = False
 
     while model_calls < MAX_MODEL_CALLS:
         if _out_of_time(session) or _past_task_cap(started_at):
@@ -186,8 +195,19 @@ async def solve(session, model: ModelClient | None = None) -> str:
             last_write_nudge = model_calls
             await session.log(f"write nudge at call {model_calls}: missing={_missing_deliverables(parsed, session)}")
         offered = _gate_tools(tools.schemas()) if gate else tools.schemas()
+        # 2026-12-28 P0-5b: predict the next call's input from the last reply (input + output) and
+        # shrink the output cap once the window gets close (floor 512, see model.guarded_output_cap).
+        next_cap = (guarded_output_cap(last_input_tokens + last_output_tokens)
+                    if last_input_tokens else None)
+        if (last_input_tokens and not low_context_announced
+                and context_window() - last_input_tokens < LOW_CONTEXT_REMAINING):
+            remaining = context_window() - last_input_tokens
+            messages.append({"role": "user", "content": _low_context_prompt(remaining)})
+            low_context_announced = True
+            await session.log(f"low context guard at call {model_calls}: remaining={remaining} tokens "
+                              f"next_output_cap={next_cap}")
         try:
-            reply = await client.chat(messages, offered)
+            reply = await client.chat(messages, offered, max_output_tokens=next_cap)
         except Cancelled:
             raise
         except ModelError as exc:
@@ -196,6 +216,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
             stop_reason = "model_error"
             break
         model_calls += 1
+        last_input_tokens = int(reply.input_tokens or 0)
+        last_output_tokens = int(reply.output_tokens or 0)
         await _report_usage(session, client.model, reply)
         await _log_call(session, f"call {model_calls}", reply, gate=gate)
 
@@ -209,7 +231,9 @@ async def solve(session, model: ModelClient | None = None) -> str:
             names = [call.name for call in reply.tool_calls]
             messages.append({"role": "assistant", "content": (reply.content or "").strip() or "(tool call cut off)"})
             messages.append({"role": "user",
-                             "content": _truncated_tool_call_prompt(names, truncated_tool_rounds)})
+                             "content": _truncated_tool_call_prompt(
+                                 names, truncated_tool_rounds,
+                                 context_window() - last_input_tokens if last_input_tokens else None)})
             await session.log(
                 f"truncated tool call blocked at call {model_calls}: tools={names} "
                 f"out={reply.output_tokens} text_chars={len(reply.content or '')}"
@@ -440,9 +464,10 @@ def _required_zip_members(instruction: str, zip_paths: list[str]) -> dict[str, l
 
 
 _ZIP_CHECK_TEMPLATE = r'''
-import csv, json, io, re, zipfile
+import csv, json, io, os, re, zipfile
 zip_path = __ZIP_PATH__
 members = __MEMBERS__
+task_root = __TASK_ROOT__
 res = {"zip": zip_path, "missing": [], "invalid": [], "members": {}}
 
 _PLACEHOLDER_RE = re.compile(r"(placeholder|lorem ipsum|dummy|your content here|example data)")
@@ -569,10 +594,204 @@ def _text_problem(name, low, txt):
         return None
     return None
 
+# --- P0-5a: cross-file consistency checks (general rules, no task-specific names) -----------
+_STAGE_PLAN_HINTS = ("flow", "head", "velocity", "duration", "volume", "skid", "passes", "reynolds")
+_DOC_EXTS = (".docx", ".pdf", ".xlsx", ".xls", ".dxf", ".csv")
+_DOC_SKIP_DIRS = frozenset({"output", ".git", "__pycache__", "node_modules", ".venv", "venv"})
+_SUPERSEDED_RE = re.compile(r"(superseded|cancelled|canceled|non[ _-]?adopted|obsolete|void)", re.I)
+_FILE_EXT_TOKENS = frozenset({"docx", "pdf", "xlsx", "xls", "dxf", "csv", "md", "txt", "doc"})
+
+def _norm_key(name):
+    return re.sub(r"[\s\-]+", "_", str(name).strip().lower()).strip("_")
+
+def _norm_stage(value):
+    return re.sub(r"[\s\-]+", "_", str(value).strip().upper()).strip("_")
+
+def _col(header, exact=(), contains=()):
+    norm = [_norm_key(h) for h in header]
+    for want in exact:
+        if want in norm:
+            return norm.index(want)
+    for i, h in enumerate(norm):
+        if any(k in h for k in contains):
+            return i
+    return -1
+
+def _time_cols(header):
+    norm = [_norm_key(h) for h in header]
+    start = next((i for i, h in enumerate(norm)
+                  if h in ("start_h", "start", "start_time", "start_hours", "begin_h", "begin")), -1)
+    finish = next((i for i, h in enumerate(norm)
+                   if h in ("finish_h", "finish", "end_h", "end", "finish_time", "finish_hours")), -1)
+    return start, finish
+
+def _stage_map(rows, want_schedule):
+    """circuit -> {stage tokens} for a plan-like table (want_schedule=False) or a schedule table."""
+    header = rows[0]
+    si = _col(header, ("stage", "stage_token", "phase"), ("_stage",))
+    if si < 0:
+        norm = [_norm_key(h) for h in header]
+        si = next((i for i, h in enumerate(norm) if h.startswith("stage_")), -1)
+    ci = _col(header, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+    if si < 0 or ci < 0:
+        return None
+    start, finish = _time_cols(header)
+    has_time = start >= 0 and finish >= 0
+    if has_time != want_schedule:
+        return None
+    if not want_schedule:
+        norm = [_norm_key(h) for h in header]
+        if not any(k in h for h in norm for k in _STAGE_PLAN_HINTS):
+            return None
+    out = {}
+    for r in rows[1:]:
+        if ci >= len(r) or si >= len(r):
+            continue
+        cid = str(r[ci]).strip()
+        stage = _norm_stage(r[si])
+        if not cid or not stage or _is_filler(cid) or _is_filler(stage):
+            continue
+        out.setdefault(cid, set()).add(stage)
+    return out or None
+
+def _stage_coverage(tables):
+    """Every stage a circuit has in its plan table must have an activity row in the schedule."""
+    problems = []
+    plans, scheds = {}, {}
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        plan = _stage_map(rows, False)
+        if plan:
+            plans[name] = plan
+            continue
+        sched = _stage_map(rows, True)
+        if sched:
+            scheds[name] = sched
+    if not plans or not scheds:
+        return problems
+    sched_name, sched = sorted(scheds.items())[0]
+    for plan_name in sorted(plans):
+        plan = plans[plan_name]
+        missing = {}
+        for cid in sorted(plan):
+            for stage in sorted(plan[cid] - sched.get(cid, set())):
+                missing.setdefault(stage, []).append(cid)
+        for stage in sorted(missing):
+            cids = missing[stage]
+            shown = ", ".join(cids[:8]) + (" ..." if len(cids) > 8 else "")
+            problems.append(
+                sched_name + ": no schedule activity for stage " + stage + " on circuit(s) " + shown
+                + " — " + plan_name + " lists this stage for them, so add " + sched_name
+                + " row(s) with stage " + stage + " (with start_h and finish_h) or remove the stage from "
+                + plan_name)
+    return problems
+
+def _documents(root):
+    docs = []
+    if not root or not os.path.isdir(root):
+        return docs
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in files:
+            if fn.lower() == "task.md":
+                continue
+            if os.path.splitext(fn)[1].lower() in _DOC_EXTS:
+                docs.append(fn)
+    return docs
+
+def _doc_tokens(text):
+    return [t for t in re.split(r"[^a-z0-9]+", str(text).lower())
+            if t and t not in _FILE_EXT_TOKENS]
+
+def _match_document(citation, docs):
+    """The task document file a register 'document' cell names (token overlap), or None."""
+    cite = _doc_tokens(citation)
+    if not cite:
+        return None
+    cset = set(cite)
+    best, best_score = None, 0.0
+    for fn in docs:
+        ftoks = set(t for t in re.split(r"[^a-z0-9]+", os.path.splitext(fn)[0].lower()) if t)
+        if not ftoks:
+            continue
+        shared = len(cset & ftoks)
+        if shared == 0:
+            continue
+        full = shared == len(cset)
+        score = 1.0 if full else (shared / float(len(cset)) if shared >= 2 else 0.0)
+        if score < 0.5:
+            continue
+        superseded = bool(_SUPERSEDED_RE.search(fn))
+        if full and not superseded:
+            return fn
+        if score > best_score:
+            best, best_score = fn, score
+    return best
+
+def _register_check(tables):
+    problems = []
+    docs = _documents(task_root)
+    for name, rows in tables.items():
+        if not rows:
+            continue
+        header = rows[0]
+        di = _col(header, ("document", "doc", "document_id", "source_doc"), ("document",))
+        cl = _col(header, ("clause", "clause_no", "clause_id", "section", "source_clause"), ("clause",))
+        if di < 0 or cl < 0:
+            continue
+        norm = [_norm_key(h) for h in header]
+        if not any(k in norm for k in ("requirement", "value", "items_bound")):
+            continue
+        data = [r for r in rows[1:] if any(str(c).strip() for c in r)]
+        if len(data) < 3:
+            problems.append(
+                name + ": only " + str(len(data)) + " requirement row(s) — list every requirement you "
+                "applied (one row per document clause or table value you used: document, clause, "
+                "requirement, value, items_bound)")
+        unmatched, superseded = [], []
+        for idx, r in enumerate(data, 2):
+            doc = str(r[di]).strip() if di < len(r) else ""
+            clause = str(r[cl]).strip() if cl < len(r) else ""
+            if _is_filler(doc) or _is_filler(clause):
+                problems.append(name + ": row " + str(idx) + " has no document/clause citation")
+                continue
+            if not docs:
+                continue
+            match = _match_document(doc, docs)
+            if match is None:
+                unmatched.append(str(idx) + ":" + doc[:40])
+            elif _SUPERSEDED_RE.search(match):
+                superseded.append(str(idx) + ":" + doc[:40] + " -> " + match[:60])
+        if unmatched:
+            current_docs = [d for d in sorted(docs) if not _SUPERSEDED_RE.search(d)] or sorted(docs)
+            problems.append(
+                name + ": row(s) " + ", ".join(unmatched[:6]) + " cite a document that matches no task "
+                "document file — cite the real document id and its clause/table number from the provided "
+                "files (e.g. " + ", ".join(current_docs[:3]) + ")")
+        if superseded:
+            problems.append(
+                name + ": row(s) " + ", ".join(superseded[:4]) + " cite a superseded/cancelled document — "
+                "cite the current revision instead (a single such row fails the register)")
+    return problems
+
+def _cross_checks(tables):
+    problems = []
+    try:
+        problems.extend(_stage_coverage(tables))
+    except Exception as exc:
+        problems.append("stage consistency check failed: " + str(exc)[:100])
+    try:
+        problems.extend(_register_check(tables))
+    except Exception as exc:
+        problems.append("register check failed: " + str(exc)[:100])
+    return problems
+
 def check():
     if not zipfile.is_zipfile(zip_path):
         res["invalid"].append("not a zip archive")
         return
+    csv_tables = {}
     z = zipfile.ZipFile(zip_path)
     names = z.namelist()
     for name in members:
@@ -659,9 +878,17 @@ def check():
             except Exception as exc:
                 res["invalid"].append(name + ": not a valid DXF (" + str(exc)[:80] + ")")
         elif low.endswith((".csv", ".json", ".md", ".txt", ".yaml", ".yml")):
-            problem = _text_problem(name, low, data.decode("utf-8", "replace"))
+            txt = data.decode("utf-8", "replace")
+            problem = _text_problem(name, low, txt)
             if problem:
                 res["invalid"].append(problem)
+            if low.endswith(".csv"):
+                try:
+                    csv_tables[name] = [r for r in csv.reader(io.StringIO(txt))
+                                        if any(str(c).strip() for c in r)]
+                except Exception:
+                    pass
+    res["invalid"].extend(_cross_checks(csv_tables))
 
 try:
     check()
@@ -671,9 +898,10 @@ print("PLE_ZIP_CHECK=" + json.dumps(res, ensure_ascii=False))
 '''
 
 
-def _zip_check_script(path: str, members: list[str]) -> str:
+def _zip_check_script(path: str, members: list[str], task_root: str | None = None) -> str:
     return (_ZIP_CHECK_TEMPLATE.replace("__ZIP_PATH__", repr(path))
-            .replace("__MEMBERS__", repr(list(members))))
+            .replace("__MEMBERS__", repr(list(members)))
+            .replace("__TASK_ROOT__", repr(task_root) if task_root else "None"))
 
 
 def _extract_zip_check(result) -> dict | None:
@@ -700,8 +928,9 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
         return
     problems: list[str] = []
     report: dict[str, dict] = {}
+    task_root = getattr(tools, "project_root", None)
     for path in zip_paths:
-        script = _zip_check_script(path, required.get(path) or [])
+        script = _zip_check_script(path, required.get(path) or [], task_root=task_root)
         command = "python3 -c " + shlex.quote(script)
         try:
             result = await tools.run("exec", {"command": command, "timeout_sec": 120})
@@ -790,16 +1019,32 @@ def _zip_answer_prompt(problems: list[str], model_calls: int) -> str:
 
 
 
-def _truncated_tool_call_prompt(names: list[str] | None = None, repeat: int = 1) -> str:
+def _truncated_tool_call_prompt(names: list[str] | None = None, repeat: int = 1,
+                                remaining_tokens: int | None = None) -> str:
     """Recovery guidance when the output cap cut a tool call in the middle (never executed)."""
     used = ", ".join(names or []) or "a tool"
     again = " Your tool call was cut off again — " if repeat >= 2 else " "
+    tail = ""
+    if remaining_tokens is not None and remaining_tokens < LOW_CONTEXT_REMAINING:
+        tail = (f" Only about {max(0, remaining_tokens)} tokens of context are left: do not send another "
+                "long exec/heredoc. Patch the deliverables with short write_file calls (append=true, a few "
+                "lines each) or a short command, then finish.")
     return (
         f"Your last reply hit the output limit in the middle of a tool call ({used}) and was cut off." + again
         + "The incomplete tool call was NOT executed. Do not resend it as one long call: split the work into "
         "short calls — write the file in parts with write_file (append=true for every later part, each part "
         "a few dozen lines), keep every exec command or heredoc short (under ~15 lines), and run it as a "
-        "separate short call afterwards."
+        "separate short call afterwards." + tail
+    )
+
+
+def _low_context_prompt(remaining_tokens: int) -> str:
+    """P0-5b: guidance when the context window is nearly full (fewer than LOW_CONTEXT_REMAINING)."""
+    return (
+        f"CONTEXT IS NEARLY FULL (~{max(0, remaining_tokens)} tokens left of the {context_window()}-token "
+        "window). Do NOT run another large exec heredoc or reprint a file. Make only short, targeted "
+        "patches with write_file (append=true, a few lines each) or a short exec command (under ~10 lines), "
+        "keep the chat reply to one or two sentences, and finish."
     )
 
 
@@ -1008,7 +1253,8 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
         if reply.tool_calls and reply.finish_reason == "length":
             names = [call.name for call in reply.tool_calls]
             messages.append({"role": "assistant", "content": (reply.content or "").strip() or "(tool call cut off)"})
-            messages.append({"role": "user", "content": _truncated_tool_call_prompt(names, 2)})
+            remaining = (context_window() - reply.input_tokens) if reply.input_tokens else None
+            messages.append({"role": "user", "content": _truncated_tool_call_prompt(names, 2, remaining)})
             await session.log(
                 f"truncated tool call blocked at ensure {attempt + 1}: tools={names} out={reply.output_tokens}"
             )

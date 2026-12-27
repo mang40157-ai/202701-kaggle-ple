@@ -813,5 +813,137 @@ class ContextCapAndGateTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FS-1200-A", zip_prompt)
 
 
+class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
+    """P0-5a: the P0-4 smoke zip passed the format check while its schedule.csv had activity rows
+    only for HYDRO (stage INITIAL_FLUSH rows missing → verifier H20 NO) and its constraint_register
+    cited a made-up document (SPEC, CL.3.9). The zip check now compares the stage tokens of the
+    plan table with the schedule table and checks the register's document citations against the
+    task's own document files — general rules, no stage or task names hardcoded."""
+
+    PLAN = (
+        "circuit_id,stage,skid_id,skids_parallel,flow_gpm,duration_h,circuit_volume_gal\n"
+        "C1,HYDRO,NONE,0,,10,28974.74\n"
+        "C1,INITIAL_FLUSH,FS-600,1,50,5,28974.74\n"
+        "C2,HYDRO,NONE,0,,10,4955.62\n"
+        "C2,INITIAL_FLUSH,FS-600,1,50,5,4955.62\n"
+    )
+    SCHED_HYDRO_ONLY = (
+        "activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+        "ACT-0,C1,HYDRO,,0,10,NONE,CREW-1,0\n"
+        "ACT-1,C2,HYDRO,,0,10,NONE,CREW-1,0\n"
+    )
+    SCHED_FULL = SCHED_HYDRO_ONLY + (
+        "ACT-2,C1,INITIAL_FLUSH,ACT-0,10,15,FS-600,CREW-1,28974.74\n"
+        "ACT-3,C2,INITIAL_FLUSH,ACT-1,15,20,FS-600,CREW-1,4955.62\n"
+    )
+    REGISTER = (
+        "id,document,clause,requirement,value,items_bound\n"
+        "1,23 25 16,3.9.1,Conductivity limit,50,Rinse\n"
+        "2,23 25 16,3.9.2,pH range,8.5-9.5,Passivation\n"
+        "3,M-601,Table 2,Flush velocity minimum,1.5,Flush\n"
+    )
+    DOCS = ("23_25_16_PCW_Cleaning_Flushing_and_Passivation_Rev3.docx",
+            "M-601_PCW_Pipe_Schedule_RevC.xlsx")
+
+    def _check(self, files: dict, docs=DOCS):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            docs_dir = os.path.join(td, "specs")
+            os.makedirs(docs_dir)
+            for name in docs:
+                with open(os.path.join(docs_dir, name), "wb") as fh:
+                    fh.write(b"doc")
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_plan_stage_missing_from_schedule_is_rejected(self):
+        result = self._check({"flush_plan.csv": self.PLAN, "schedule.csv": self.SCHED_HYDRO_ONLY})
+        joined = " | ".join(result["invalid"])
+        self.assertIn("schedule.csv: no schedule activity for stage INITIAL_FLUSH", joined)
+        self.assertIn("C1, C2", joined)
+        self.assertNotIn("stage HYDRO", joined)
+
+    def test_plan_stages_covered_by_schedule_pass(self):
+        result = self._check({"flush_plan.csv": self.PLAN, "schedule.csv": self.SCHED_FULL})
+        self.assertEqual(result["invalid"], [])
+
+    def test_register_with_unmatched_document_and_two_rows_is_rejected(self):
+        register = ("id,document,clause,requirement,value,items_bound\n"
+                    "1,SPEC,CL.3.9,Conductivity limit,50,Rinse\n"
+                    "2,SPEC,CL.3.9,pH range,8.5-9.5,Passivation\n")
+        result = self._check({"constraint_register.csv": register})
+        joined = " | ".join(result["invalid"])
+        self.assertIn("only 2 requirement row(s)", joined)
+        self.assertIn("matches no task document file", joined)
+        self.assertIn("SPEC", joined)
+
+    def test_register_citing_a_superseded_document_is_rejected(self):
+        docs = self.DOCS + ("M-PID-103_Pcw_Cdu_Distribution_RevA_SUPERSEDED.dxf",
+                            "M-PID-103_Pcw_Cdu_Distribution_RevC.dxf")
+        register = (self.REGISTER.replace("3,M-601,Table 2", "3,M-PID-103 RevA,Table 2"))
+        result = self._check({"constraint_register.csv": register}, docs=docs)
+        joined = " | ".join(result["invalid"])
+        self.assertIn("superseded/cancelled", joined)
+        self.assertIn("M-PID-103 RevA", joined)
+
+    def test_register_with_real_document_clauses_passes(self):
+        result = self._check({"constraint_register.csv": self.REGISTER})
+        self.assertEqual(result["invalid"], [])
+
+    async def test_low_context_guard_shrinks_the_cap_and_guides_short_patches(self):
+        """P0-5b: the P0-4 smoke cut calls 18-20 because remaining context (2,825 → 2,591) was
+        smaller than the 2,800-token output cap. Near the window end the next call's cap must be
+        min(cap, window - predicted - 800) with a 512 floor, plus short-patch guidance."""
+        import harness
+        from ple_agent.model import guarded_output_cap
+
+        session = FakeSession("Compute the load and write it to /app/out.txt.")
+        seen = []
+
+        class GuardModel(ScriptedModel):
+            async def chat(self, messages, tools=None, **kwargs):
+                seen.append(kwargs)
+                return await super().chat(messages, tools, **kwargs)
+
+        model = GuardModel([
+            Reply(tool_calls=[write_call("/app/out.txt", "222.4 N")], finish_reason="tool_calls",
+                  input_tokens=29_900, output_tokens=500),
+            Reply(content="Wrote /app/out.txt."),
+        ])
+        final = await solve(session, model)
+        self.assertIn("Files written: /app/out.txt", final)
+        self.assertIsNone(seen[0].get("max_output_tokens"))
+        self.assertEqual(seen[1].get("max_output_tokens"), guarded_output_cap(30_400))
+        second_messages = " ".join(str(m.get("content", "")) for m in model.calls[1])
+        self.assertIn("CONTEXT IS NEARLY FULL", second_messages)
+        self.assertIn("write_file", second_messages)
+        self.assertTrue(any("low context guard" in entry for entry in session.logs))
+
+    def test_guard_cap_floor_is_512(self):
+        from ple_agent.model import guarded_output_cap
+
+        self.assertEqual(guarded_output_cap(27_999, base_cap=2800), 2800)
+        self.assertEqual(guarded_output_cap(28_000, base_cap=2800), 2800)
+        self.assertEqual(guarded_output_cap(29_000, base_cap=2800), 2800)  # room 2,968 > cap
+        self.assertEqual(guarded_output_cap(29_359, base_cap=2800), 32768 - 29359 - 800)
+        self.assertEqual(guarded_output_cap(31_500, base_cap=2800), 512)
+        self.assertEqual(guarded_output_cap(40_000, base_cap=2800), 512)
+
+
 if __name__ == "__main__":
     unittest.main()

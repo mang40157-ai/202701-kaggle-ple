@@ -202,5 +202,57 @@ class ServerErrorRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls[1]["messages"]), 1)
 
 
+class ContextGuardTest(unittest.IsolatedAsyncioTestCase):
+    """P0-5b: from 28,000 input tokens on the output cap shrinks to what still fits the 32,768-token
+    window: min(cap, window - in - 800), never below 512 (P0-4 calls 18-20 were cut by length)."""
+
+    async def asyncSetUp(self):
+        self.saved = {k: os.environ.get(k) for k in ("PLE_MAX_OUTPUT_TOKENS", "PLE_CONTEXT_WINDOW",
+                                                      "PLE_CONTEXT_GUARD_START")}
+        os.environ["PLE_MAX_OUTPUT_TOKENS"] = "2800"
+        for k in ("PLE_CONTEXT_WINDOW", "PLE_CONTEXT_GUARD_START"):
+            os.environ.pop(k, None)
+
+    async def asyncTearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_guard_start_and_floor(self):
+        self.assertEqual(model_module.guarded_output_cap(27_000), 2800)
+        self.assertEqual(model_module.guarded_output_cap(28_000), 2800)  # room 3,968 > cap
+        self.assertEqual(model_module.guarded_output_cap(29_300), 32768 - 29300 - 800)
+        self.assertEqual(model_module.guarded_output_cap(31_500), 512)
+        self.assertEqual(model_module.guarded_output_cap(33_000), 512)
+        self.assertEqual(model_module.guarded_output_cap(30_000, base_cap=0), 32768 - 30000 - 800)
+
+    async def test_client_shrinks_the_next_call_after_a_large_reply(self):
+        class BigReplyCompletions:
+            def __init__(self):
+                self.calls = []
+
+            async def create(self, **kwargs):
+                self.calls.append(kwargs)
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        message=SimpleNamespace(content="ok", tool_calls=None),
+                        finish_reason="stop",
+                    )],
+                    usage=SimpleNamespace(prompt_tokens=29_943, completion_tokens=2_000,
+                                          prompt_tokens_details=None),
+                )
+
+        client = ModelClient()
+        fake = BigReplyCompletions()
+        client._client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
+        await client.chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(fake.calls[0]["max_tokens"], 2800)
+        await client.chat([{"role": "user", "content": "hi"}])
+        # predicted next input = 29,943 + 2,000 = 31,943 -> room 25 -> floor 512
+        self.assertEqual(fake.calls[1]["max_tokens"], 512)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,12 +38,58 @@ CONNECT_TIMEOUT_SEC = 30.0
 # paid for in several short steps that can still end in write_file.
 DEFAULT_MAX_OUTPUT_TOKENS = 1600
 
+# 2026-12-28 P0-5b: context remaining guard. The local proxy serves the model with a 32,768-token
+# window (NUM_CTX). In the P0-4 smoke run calls 18-20 were cut mid tool call (finish=length)
+# because the tokens left in the window (2,825 → 2,591) were smaller than the 2,800-token output
+# cap. From 28,000 input tokens on, the output cap shrinks to what still fits in the window:
+# min(base cap, window - in - 800), never below 512 (a zero or negative limit must not be sent).
+CONTEXT_WINDOW_DEFAULT = 32768
+CONTEXT_GUARD_START_DEFAULT = 28000
+CONTEXT_GUARD_RESERVE = 800
+CONTEXT_MIN_OUTPUT_TOKENS = 512
+
 
 def _output_cap() -> int:
     try:
         return max(0, int(os.environ.get("PLE_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS)))
     except (TypeError, ValueError):
         return DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def context_window() -> int:
+    """The model's context window in tokens (the proxy's NUM_CTX)."""
+    return max(1024, _env_int("PLE_CONTEXT_WINDOW", CONTEXT_WINDOW_DEFAULT))
+
+
+def context_guard_start() -> int:
+    """Input-token count from which the output cap is shrunk to the remaining window."""
+    return max(0, _env_int("PLE_CONTEXT_GUARD_START", CONTEXT_GUARD_START_DEFAULT))
+
+
+def guarded_output_cap(predicted_input_tokens: int, base_cap: int | None = None) -> int:
+    """Output cap for the next call given the input tokens it is expected to carry.
+
+    Below the guard start the configured cap is returned unchanged. From there on the cap is
+    min(cap, window - predicted - reserve) with a 512-token floor so the request never carries
+    a zero or negative limit (a zero limit disables the cap in model.py's caller).
+    """
+    cap = _output_cap() if base_cap is None else max(0, int(base_cap))
+    try:
+        predicted = max(0, int(predicted_input_tokens or 0))
+    except (TypeError, ValueError):
+        predicted = 0
+    if predicted < context_guard_start():
+        return cap
+    room = context_window() - predicted - CONTEXT_GUARD_RESERVE
+    guarded = max(CONTEXT_MIN_OUTPUT_TOKENS, room)
+    return min(cap, guarded) if cap > 0 else guarded
 
 
 class ModelError(RuntimeError):
@@ -103,6 +149,10 @@ class ModelClient:
     def __init__(self, session: Any = None):
         self.session = session
         self.model = model_name()
+        # P0-5b: tokens reported by the last reply, so a caller that passes no explicit limit
+        # (summary / ensure rounds) still gets the context-remaining cap.
+        self.last_input_tokens = 0
+        self.last_output_tokens = 0
         self._client = AsyncOpenAI(
             api_key=os.environ.get("OPENAI_API_KEY") or "not-provided",
             base_url=os.environ.get("OPENAI_BASE_URL") or None,
@@ -118,6 +168,12 @@ class ModelClient:
             return BASE_TIMEOUT_SEC
         return max(30.0, min(BASE_TIMEOUT_SEC, left - 45.0))
 
+    def next_output_cap(self) -> int:
+        """Cap for the next call when the caller does not pass one: shrink it near the window end."""
+        if not self.last_input_tokens:
+            return _output_cap()
+        return guarded_output_cap(self.last_input_tokens + self.last_output_tokens)
+
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                    temperature: float = 0.0, max_output_tokens: int | None = None) -> Reply:
         kwargs: dict[str, Any] = {
@@ -128,7 +184,7 @@ class ModelClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        limit = max_output_tokens if max_output_tokens is not None else _output_cap()
+        limit = max_output_tokens if max_output_tokens is not None else self.next_output_cap()
         if limit:
             kwargs["max_tokens"] = int(limit)
 
@@ -158,7 +214,10 @@ class ModelClient:
             except Exception as exc:  # openai raises several unrelated types
                 last_error = _classify(exc)
             else:
-                return _to_reply(response, attempt)
+                reply = _to_reply(response, attempt, limit)
+                self.last_input_tokens = int(reply.input_tokens or 0)
+                self.last_output_tokens = int(reply.output_tokens or 0)
+                return reply
 
             if not last_error.retryable or attempt == MAX_ATTEMPTS:
                 raise last_error
@@ -190,7 +249,7 @@ def _short(exc: Exception) -> str:
     return text[:400]
 
 
-def _to_reply(response: Any, attempt: int) -> Reply:
+def _to_reply(response: Any, attempt: int, output_cap: int | None = None) -> Reply:
     try:
         choice = response.choices[0]
     except (AttributeError, IndexError):
@@ -215,7 +274,7 @@ def _to_reply(response: Any, attempt: int) -> Reply:
     # gateways still report finish_reason "stop" with empty content and no tool call (run 6:
     # 18 of 37 calls ended `finish=stop tools=none text_chars=0 out=1600`). Treat that reply
     # as capped ("length") so the loop's stop-writing guidance fires instead of an empty loop.
-    cap = _output_cap()
+    cap = _output_cap() if output_cap is None else output_cap
     if finish_reason == "stop" and not content.strip() and not tool_calls and cap and output_tokens >= cap:
         finish_reason = "length"
     return Reply(
