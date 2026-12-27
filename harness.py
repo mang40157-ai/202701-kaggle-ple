@@ -454,6 +454,21 @@ def _placeholder_hit(val):
         return True
     return bool(_BARE_DUMMY_RE.fullmatch(v))
 
+# P0-3 (2026-12-27): the P0-2 smoke zip passed with a header row plus two data rows of
+# `--` in every cell and a JSON of empty objects / total_usd 0. The instruction allows
+# `--`/N/A/NONE/blank as "not applicable" for a cell a row does not use, so a single
+# `--` is fine; a table or a numeric column with nothing but `--` is an unfilled template.
+_FILLER_TOKENS = frozenset({"", "-", "--", "---", "—", "–", "n/a", "na", "none",
+                           "null", "nan", "tbd", "tba", "todo", "?"})
+_NUMERIC_HEADER_RE = re.compile(
+    r"(gpm|fps|_ft$|_gal$|_h$|_hp$|_kw$|_kwh$|_ppm$|_ph$|_temp|_psig$|_psi$|_kpa$|_mpa$|_vol"
+    r"|volume|reynolds|duration|passes|quantity|_qty|start|finish|_cost$|_usd$|total|_rate$"
+    r"|_count$|_value$|_flow|flow_|velocity|_speed$|_mass$|_weight$|_load$|_stress$|_ratio$"
+    r"|_area$|_length$|_diameter$|_thickness$|_power$|_energy$)")
+
+def _is_filler(v):
+    return str(v).strip().lower() in _FILLER_TOKENS
+
 def _text_problem(name, low, txt):
     """P0-2: csv/json/md/txt/yaml members need real content, not 25-byte dummy rows."""
     if low.endswith(".csv"):
@@ -466,6 +481,26 @@ def _text_problem(name, low, txt):
             for c in r:
                 if _placeholder_hit(c):
                     return name + ": placeholder/dummy value in CSV: " + str(c)[:40]
+        header = [str(c).strip() for c in rows[0]]
+        data = rows[1:]
+        width = max(len(r) for r in rows)
+        filler_cells = 0
+        for i, r in enumerate(data, 2):
+            cells = [str(c) for c in r]
+            fill = sum(1 for c in cells if _is_filler(c)) + (width - len(cells))
+            filler_cells += fill
+            if fill >= width:
+                return name + ": unfilled template — data row " + str(i) + " has only '--'/empty cells"
+        if width and filler_cells * 100 >= width * len(data) * 70:
+            return (name + ": unfilled template — " + str(filler_cells) + " of " + str(width * len(data))
+                    + " data cells are '--'/empty (values were not computed)")
+        for j, h in enumerate(header):
+            hl = h.strip().lower()
+            if not hl or not _NUMERIC_HEADER_RE.search(hl):
+                continue
+            vals = [str(r[j]).strip() for r in data if j < len(r)]
+            if vals and all(_is_filler(v) for v in vals):
+                return name + ": numeric column '" + hl + "' has no computed values (all '--'/empty)"
         return None
     if low.endswith(".json"):
         try:
@@ -473,12 +508,18 @@ def _text_problem(name, low, txt):
         except Exception as exc:
             return name + ": not valid JSON (" + str(exc)[:60] + ")"
         leaves = []
+        empties = 0
 
         def _walk(o):
+            nonlocal empties
             if isinstance(o, dict):
+                if not o:
+                    empties += 1
                 for k in o:
                     _walk(o[k])
             elif isinstance(o, list):
+                if not o:
+                    empties += 1
                 for v in o:
                     _walk(v)
             else:
@@ -490,6 +531,22 @@ def _text_problem(name, low, txt):
         for leaf in leaves:
             if _placeholder_hit(leaf):
                 return name + ": placeholder value in JSON: " + str(leaf)[:40]
+        substantive = 0
+        for leaf in leaves:
+            if leaf is None:
+                continue
+            if isinstance(leaf, bool):
+                substantive += 1
+                continue
+            if isinstance(leaf, (int, float)):
+                if leaf != 0:
+                    substantive += 1
+                continue
+            if not _is_filler(leaf):
+                substantive += 1
+        if substantive < 2:
+            return (name + ": JSON has no computed values (empty objects/lists: " + str(empties)
+                    + ", zero/blank leaves: " + str(len(leaves) - substantive) + ")")
         return None
     if low.endswith((".md", ".txt")):
         lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
@@ -694,7 +751,9 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
         + f". Fix every item now (you have {left} model calls left): put each missing file inside the "
           "archive at its named path in the real format the task asks for — xlsx = openpyxl workbook "
           "(not a CSV renamed to .xlsx), dxf = ezdxf drawing, pdf = reportlab/PDF, markdown/csv = text — "
-          "and rebuild the zip. Do not stop with a partial package."
+          "and rebuild the zip. Replace every `--`/blank skeleton row and every empty JSON object or "
+          "zero total with numbers you actually computed in python3 (exec) or `calculate`. "
+          "Do not stop with a partial package."
     )
 
 
@@ -703,10 +762,14 @@ def _zip_passed_prompt(calls_left: int) -> str:
     # 형식·행 검사만 통과했다는 점과 아직 내용은 채점 전이라는 점을 분명히 한다.
     return (
         "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the submission "
-        "archive, opens, and every worksheet holds data rows. The grader still checks the engineering "
-        "values inside those files (computed numbers, schedule rows, constraint-register clauses, "
-        f"design-basis conflicts). You still have {calls_left} model calls: use them to compute and fill "
-        "the real values in every table — every scenario, wall line, station and cost row the task asks "
+        "archive, opens, and holds data rows. The grader still checks the engineering values inside "
+        "those files (computed numbers, schedule rows, constraint-register clauses, design-basis "
+        "conflicts). Only values you actually computed — with python3 in `exec` or `calculate` — "
+        "count: a CSV whose data rows are `--`/blank skeletons (an unfilled template) or a JSON of "
+        "empty objects and zero totals is not a submission and scores zero; `--`/N/A is only for a "
+        "cell a row genuinely does not use (e.g. skid/flow columns on HYDRO or HOLD rows). "
+        f"You still have {calls_left} model calls: use them to compute and fill the real values in "
+        "every table — every circuit, stage, scenario, wall line, station and cost row the task asks "
         "for, not one representative row per sheet — keep the files consistent, rebuild the archive "
         "after each change, and do not stop with placeholder rows or a short summary while calls remain."
     )

@@ -657,6 +657,63 @@ class ZipTextGateTest(unittest.TestCase):
         self.assertIn("at least 2 data rows", joined)
         self.assertIn("too short", joined)
 
+    # P0-3: the P0-2 smoke zip passed with header + two rows of `--` and an empty resources.json.
+    def test_unfilled_template_csv_and_empty_json_are_rejected(self):
+        result = self._check({
+            "flush_plan.csv": ("circuit_id,stage,skid_id,flow_gpm,reynolds,duration_h\n"
+                               "--,--,--,--,--,--\n--,--,--,--,--,--\n"),
+            "resources.json": ('{"skid_assignment": {}, "water_profile": {}, "discharge_profile": {}, '
+                               '"power_check": {}, "chemical_orders": [], "cost": {"total_usd": 0}}'),
+            "MOP.md": self.GOOD["MOP.md"],
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("unfilled template", joined)
+        self.assertIn("data row 2 has only", joined)
+        self.assertIn("no computed values", joined)
+        self.assertIn("empty objects/lists: 5", joined)
+
+    def test_template_with_empty_json_objects_is_rejected_even_with_one_number(self):
+        result = self._check({
+            "resources.json": ('{"skid_assignment": {}, "water_profile": {}, "chemical_orders": [], '
+                               '"cost": {"total_usd": 0, "contingency_usd": 0.0}}'),
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("no computed values", joined)
+
+    def test_unused_cells_with_dashes_but_computed_numbers_pass(self):
+        result = self._check({
+            "flush_plan.csv": ("circuit_id,stage,skid_id,flow_gpm,duration_h\n"
+                               "C1,FLUSH,S1,120.5,3.5\n"
+                               "C1,HOLD,--,--,2.0\n"
+                               "C2,FLUSH,S2,118.0,3.2\n"),
+            "resources.json": ('{"skid_assignment": {"C1": "S1", "C2": "S2"}, '
+                               '"cost": {"total_usd": 12400.5, "contingency": 0}}'),
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertNotIn("unfilled template", joined)
+        self.assertNotIn("numeric column", joined)
+        self.assertNotIn("no computed values", joined)
+
+    def test_numeric_column_with_only_dashes_is_rejected(self):
+        result = self._check({
+            "flush_plan.csv": ("circuit_id,stage,flow_gpm,duration_h\n"
+                               "C1,FLUSH,--,3.5\n"
+                               "C2,FLUSH,--,3.2\n"),
+        })
+        joined = " | ".join(result["invalid"])
+        self.assertIn("numeric column 'flow_gpm' has no computed values", joined)
+
+    def test_zip_passed_prompt_says_only_computed_values_count(self):
+        import harness
+
+        text = harness._zip_passed_prompt(7)
+        self.assertIn("Only values you actually computed", text)
+        self.assertIn("unfilled template", text)
+        self.assertIn("scores zero", text)
+        self.assertIn("7 model calls", text)
+        fix = harness._zip_fix_prompt(["flush_plan.csv: unfilled template"], 4)
+        self.assertIn("Replace every `--`/blank skeleton row", fix)
+
 
 if __name__ == "__main__":
     unittest.main()
