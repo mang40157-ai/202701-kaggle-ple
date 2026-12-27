@@ -250,8 +250,40 @@ class ContextGuardTest(unittest.IsolatedAsyncioTestCase):
         await client.chat([{"role": "user", "content": "hi"}])
         self.assertEqual(fake.calls[0]["max_tokens"], 2800)
         await client.chat([{"role": "user", "content": "hi"}])
-        # predicted next input = 29,943 + 2,000 = 31,943 -> room 25 -> floor 512
+        # predicted next input = 29,943 + 2,000 (appended content) + 600 = 32,543 -> floor 512
         self.assertEqual(fake.calls[1]["max_tokens"], 512)
+
+    async def test_truncated_tool_call_output_is_not_counted_as_appended(self):
+        """P0-6 (페이블 R1): a blocked tool call is not appended (only a short note), so do not add
+        its 2,800 output tokens to the next input estimate."""
+        class TruncatedCompletions:
+            def __init__(self):
+                self.calls = []
+
+            async def create(self, **kwargs):
+                self.calls.append(kwargs)
+                call = SimpleNamespace(id="c1", function=SimpleNamespace(name="exec", arguments='{"x": 1}'))
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(
+                        message=SimpleNamespace(content="", tool_calls=[call]),
+                        finish_reason="length",
+                    )],
+                    usage=SimpleNamespace(prompt_tokens=28_771, completion_tokens=2_800,
+                                          prompt_tokens_details=None),
+                )
+
+        client = ModelClient()
+        fake = TruncatedCompletions()
+        client._client = SimpleNamespace(chat=SimpleNamespace(completions=fake))
+        await client.chat([{"role": "user", "content": "hi"}])
+        await client.chat([{"role": "user", "content": "hi"}])
+        # next input estimate = 28,771 + 0 + 600 = 29,371 -> cap 32,768 - 29,371 - 800 = 2,597
+        self.assertEqual(fake.calls[1]["max_tokens"], 32768 - 29_371 - 800)
+
+    def test_next_input_estimate(self):
+        self.assertEqual(model_module.next_input_estimate(0, 100), 0)
+        self.assertEqual(model_module.next_input_estimate(27_000, 2_000), 27_000 + 2_000 + 600)
+        self.assertEqual(model_module.next_input_estimate(28_771, 2_800, output_appended=False), 28_771 + 600)
 
 
 if __name__ == "__main__":

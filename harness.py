@@ -33,7 +33,7 @@ from ple_agent import constraints as constraints_module
 from ple_agent import parse as parse_module
 from ple_agent.mcp import McpClient
 from ple_agent.model import (ModelClient, ModelError, context_window, dump_tool_arguments,
-                             guarded_output_cap)
+                             guarded_output_cap, next_input_estimate)
 from ple_agent.protocol import Cancelled, TaskError
 from ple_agent.tools import ToolRunner, env_int, to_json
 
@@ -177,6 +177,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     truncated_tool_rounds = 0
     last_input_tokens = 0
     last_output_tokens = 0
+    last_output_appended = True
     low_context_announced = False
 
     while model_calls < MAX_MODEL_CALLS:
@@ -197,8 +198,9 @@ async def solve(session, model: ModelClient | None = None) -> str:
         offered = _gate_tools(tools.schemas()) if gate else tools.schemas()
         # 2026-12-28 P0-5b: predict the next call's input from the last reply (input + output) and
         # shrink the output cap once the window gets close (floor 512, see model.guarded_output_cap).
-        next_cap = (guarded_output_cap(last_input_tokens + last_output_tokens)
-                    if last_input_tokens else None)
+        next_cap = (guarded_output_cap(next_input_estimate(
+            last_input_tokens, last_output_tokens, last_output_appended))
+            if last_input_tokens else None)
         if (last_input_tokens and not low_context_announced
                 and context_window() - last_input_tokens < LOW_CONTEXT_REMAINING):
             remaining = context_window() - last_input_tokens
@@ -218,6 +220,9 @@ async def solve(session, model: ModelClient | None = None) -> str:
         model_calls += 1
         last_input_tokens = int(reply.input_tokens or 0)
         last_output_tokens = int(reply.output_tokens or 0)
+        truncated_call = bool(reply.tool_calls) and reply.finish_reason == "length"
+        last_output_appended = (bool(reply.tool_calls) and not truncated_call) or bool(
+            (reply.content or "").strip())
         await _report_usage(session, client.model, reply)
         await _log_call(session, f"call {model_calls}", reply, gate=gate)
 
@@ -985,7 +990,13 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "(not a CSV renamed to .xlsx), dxf = ezdxf drawing, pdf = reportlab/PDF, markdown/csv = text — "
           "and rebuild the zip. Replace every `--`/blank skeleton row and every empty JSON object or "
           "zero total with numbers you actually computed in python3 (exec) or `calculate`. "
-          "Do not stop with a partial package."
+          "Do not stop with a partial package. "
+          "IMPORTANT — keep every fix SHORT: do NOT rewrite all the files in one large exec heredoc "
+          "(it is cut off at the output limit and the zip is never rebuilt). Fix ONLY the files named in "
+          "the items above, one short call at a time: a small `write_file` patch (append=true for added "
+          "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
+          "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
+          "and let the check run again."
     )
 
 
@@ -1003,7 +1014,9 @@ def _zip_passed_prompt(calls_left: int) -> str:
         f"You still have {calls_left} model calls: use them to compute and fill the real values in "
         "every table — every circuit, stage, scenario, wall line, station and cost row the task asks "
         "for, not one representative row per sheet — keep the files consistent, rebuild the archive "
-        "after each change, and do not stop with placeholder rows or a short summary while calls remain."
+        "after each change, and do not stop with placeholder rows or a short summary while calls remain. "
+        "Keep every change short (a small write_file patch or a command under ~15 lines) so it is not "
+        "cut off at the output limit."
     )
 
 
@@ -1014,6 +1027,8 @@ def _zip_answer_prompt(problems: list[str], model_calls: int) -> str:
         + "; ".join(problems[:8])
         + f". Fix these now — you still have {left} model calls. Put the missing files into the archive in "
           "their real formats (openpyxl workbook for .xlsx, ezdxf for .dxf, PDF for .pdf) and rebuild it. "
+          "Keep each fix short (a small write_file patch or a python3 script under ~15 lines; do not "
+          "rewrite every file in one large exec heredoc) and let the check run again after each rebuild. "
           "Do not answer with prose only."
     )
 

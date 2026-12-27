@@ -47,6 +47,11 @@ CONTEXT_WINDOW_DEFAULT = 32768
 CONTEXT_GUARD_START_DEFAULT = 28000
 CONTEXT_GUARD_RESERVE = 800
 CONTEXT_MIN_OUTPUT_TOKENS = 512
+# P0-6 (3석 R1 수렴): a blocked tool call is NOT appended to the conversation (only a short
+# "(tool call cut off)" note is), so its output must not be counted in the next input estimate.
+# Real growth after a truncated reply was +113~+557 tokens (call 17→18, ensure 2→3); after a
+# normal tool call +2,723 (call 16→17 = output 2,156 + 567).
+CONTEXT_GROWTH_ALLOWANCE = 600
 
 
 def _output_cap() -> int:
@@ -71,6 +76,15 @@ def context_window() -> int:
 def context_guard_start() -> int:
     """Input-token count from which the output cap is shrunk to the remaining window."""
     return max(0, _env_int("PLE_CONTEXT_GUARD_START", CONTEXT_GUARD_START_DEFAULT))
+
+
+def next_input_estimate(input_tokens: int, output_tokens: int, output_appended: bool = True) -> int:
+    """Input tokens the next call is expected to carry: observed input + appended output + allowance."""
+    base = max(0, int(input_tokens or 0))
+    if base == 0:
+        return 0
+    extra = max(0, int(output_tokens or 0)) if output_appended else 0
+    return base + extra + CONTEXT_GROWTH_ALLOWANCE
 
 
 def guarded_output_cap(predicted_input_tokens: int, base_cap: int | None = None) -> int:
@@ -153,6 +167,7 @@ class ModelClient:
         # (summary / ensure rounds) still gets the context-remaining cap.
         self.last_input_tokens = 0
         self.last_output_tokens = 0
+        self.last_output_appended = True
         self._client = AsyncOpenAI(
             api_key=os.environ.get("OPENAI_API_KEY") or "not-provided",
             base_url=os.environ.get("OPENAI_BASE_URL") or None,
@@ -172,7 +187,9 @@ class ModelClient:
         """Cap for the next call when the caller does not pass one: shrink it near the window end."""
         if not self.last_input_tokens:
             return _output_cap()
-        return guarded_output_cap(self.last_input_tokens + self.last_output_tokens)
+        predicted = next_input_estimate(self.last_input_tokens, self.last_output_tokens,
+                                        self.last_output_appended)
+        return guarded_output_cap(predicted)
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                    temperature: float = 0.0, max_output_tokens: int | None = None) -> Reply:
@@ -217,6 +234,9 @@ class ModelClient:
                 reply = _to_reply(response, attempt, limit)
                 self.last_input_tokens = int(reply.input_tokens or 0)
                 self.last_output_tokens = int(reply.output_tokens or 0)
+                truncated_call = bool(reply.tool_calls) and reply.finish_reason == "length"
+                self.last_output_appended = (bool(reply.tool_calls) and not truncated_call) or bool(
+                    (reply.content or "").strip())
                 return reply
 
             if not last_error.retryable or attempt == MAX_ATTEMPTS:

@@ -713,6 +713,10 @@ class ZipTextGateTest(unittest.TestCase):
         self.assertIn("7 model calls", text)
         fix = harness._zip_fix_prompt(["flush_plan.csv: unfilled template"], 4)
         self.assertIn("Replace every `--`/blank skeleton row", fix)
+        # P0-6 (3석 R1 수렴): 거절 후 전체 재작성 대형 heredoc 금지 · 거절된 파일만 짧게 패치
+        self.assertIn("do NOT rewrite all the files in one large exec heredoc", fix)
+        self.assertIn("Fix ONLY the files named", fix)
+        self.assertIn("under ~15 lines", fix)
 
 
 class ContextCapAndGateTest(unittest.IsolatedAsyncioTestCase):
@@ -928,11 +932,41 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         final = await solve(session, model)
         self.assertIn("Files written: /app/out.txt", final)
         self.assertIsNone(seen[0].get("max_output_tokens"))
-        self.assertEqual(seen[1].get("max_output_tokens"), guarded_output_cap(30_400))
+        from ple_agent.model import next_input_estimate
+        self.assertEqual(seen[1].get("max_output_tokens"),
+                         guarded_output_cap(next_input_estimate(29_900, 500)))
         second_messages = " ".join(str(m.get("content", "")) for m in model.calls[1])
         self.assertIn("CONTEXT IS NEARLY FULL", second_messages)
         self.assertIn("write_file", second_messages)
         self.assertTrue(any("low context guard" in entry for entry in session.logs))
+
+    async def test_blocked_tool_call_output_is_not_counted_in_the_next_input_estimate(self):
+        """P0-6 (페이블 R1): a truncated tool call is not appended to the conversation (only a short
+        note is), so summing its 2,800 output tokens gave ensure 2 a 512 cap when 2,640 fit."""
+        import harness
+        from ple_agent.model import guarded_output_cap, next_input_estimate
+
+        session = FakeSession("Compute the load and write it to /app/out.txt.")
+        seen = []
+
+        class GuardModel(ScriptedModel):
+            async def chat(self, messages, tools=None, **kwargs):
+                seen.append(kwargs)
+                return await super().chat(messages, tools, **kwargs)
+
+        model = GuardModel([
+            Reply(tool_calls=[write_call("/app/out.txt", "222.4 N")], finish_reason="length",
+                  input_tokens=28_771, output_tokens=2_800),
+            Reply(tool_calls=[write_call("/app/out.txt", "222.4 N")], finish_reason="tool_calls",
+                  input_tokens=29_371, output_tokens=60),
+            Reply(content="Wrote /app/out.txt."),
+        ])
+        await solve(session, model)
+        expected = guarded_output_cap(next_input_estimate(28_771, 2_800, output_appended=False))
+        counted = guarded_output_cap(next_input_estimate(28_771, 2_800, output_appended=True))
+        self.assertNotEqual(expected, 512)
+        self.assertGreater(expected, counted)
+        self.assertEqual(seen[1].get("max_output_tokens"), expected)
 
     def test_guard_cap_floor_is_512(self):
         from ple_agent.model import guarded_output_cap
