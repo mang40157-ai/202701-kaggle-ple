@@ -1913,6 +1913,54 @@ class P11ContextRegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(model.kwargs[-1]["max_output_tokens"],
                              guarded_output_cap(30000 + 1330 + 600 - freed))
 
+    def test_stage_order_violation_is_flagged_and_sequential_schedule_passes(self):
+        flush = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+                 "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n"
+                 "C1,CHEM_CLEAN,FS-600-A,1,50,30000\n")
+        hdr = ("activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,"
+               "water_draw_gal\n")
+        overlap = (hdr + "A1,C1,INITIAL_FLUSH,,0,12,FS-600-A,CREW1,0\n"
+                   "A2,C1,CHEM_CLEAN,,8,32,FS-600-A,CREW1,0\n")
+        joined = " | ".join(self._zipcheck({"flush_plan.csv": flush, "schedule.csv": overlap})["invalid"])
+        self.assertIn("schedule.csv: stage order — C1/CHEM_CLEAN starts at 8 h before INITIAL_FLUSH ends at 12 h",
+                      joined)
+        sequential = (hdr + "A1,C1,INITIAL_FLUSH,,0,12,FS-600-A,CREW1,0\n"
+                      "A2,C1,CHEM_CLEAN,,12,36,FS-600-A,CREW1,0\n")
+        joined_ok = " | ".join(self._zipcheck({"flush_plan.csv": flush, "schedule.csv": sequential})["invalid"])
+        self.assertNotIn("stage order", joined_ok)
+
+    def test_auto_repair_deletes_accepted_hydro_schedule_rows_and_zeroes_plan(self):
+        import contextlib
+        import harness
+        import io
+        import os
+        import tempfile
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            zp = os.path.join(td, "submission.zip")
+            plan = ("circuit_id,stage,skid_id,duration_h\n"
+                    "C1,HYDRO,NONE,2\nC1,INITIAL_FLUSH,FS-600-A,5\n"
+                    "C2,HYDRO,NONE,2\nC2,INITIAL_FLUSH,FS-600-B,5\n")
+            sched = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id\n"
+                     "A1,C1,HYDRO,0,2,NONE\nA2,C1,INITIAL_FLUSH,2,7,FS-600-A\n"
+                     "A3,C2,HYDRO,7,9,NONE\nA4,C2,INITIAL_FLUSH,9,14,FS-600-B\n")
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("flush_plan.csv", plan)
+                z.writestr("schedule.csv", sched)
+            script = (harness._HYDRO_REPAIR_TEMPLATE.replace("__ZIP_PATH__", repr(zp))
+                      .replace("__CIDS__", repr(["C1"])))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "repair", "exec"), {})
+            self.assertIn("__hydro_repair__ removed=1 zeroed=1", out.getvalue())
+            z = zipfile.ZipFile(zp)
+            sched_txt = z.read("schedule.csv").decode("utf-8")
+            self.assertNotIn("C1,HYDRO", sched_txt)
+            self.assertIn("C2,HYDRO", sched_txt)
+            plan_txt = z.read("flush_plan.csv").decode("utf-8")
+            self.assertIn("C1,HYDRO,NONE,0", plan_txt)
+            self.assertIn("C2,HYDRO,NONE,2", plan_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

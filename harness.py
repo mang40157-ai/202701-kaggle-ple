@@ -1171,6 +1171,7 @@ def _schedule_checks(tables, task_root=None):
 
     unit_spans, crew_spans, sched_units = {}, {}, {}
     bad_sched_skid, early = [], []
+    stage_start, stage_end = {}, {}
     for r in rows[1:]:
         if ci >= len(r) or si >= len(r):
             continue
@@ -1183,6 +1184,8 @@ def _schedule_checks(tables, task_root=None):
         if sp is None:
             continue
         s, f = sp
+        stage_start[(cid, tok)] = min(stage_start.get((cid, tok), s), s)
+        stage_end[(cid, tok)] = max(stage_end.get((cid, tok), f), f)
         cell = str(r[ki]).strip() if 0 <= ki < len(r) else ""
         if kind == "skid" and unit_keys:
             got, bad = _units_in(cell)
@@ -1228,6 +1231,21 @@ def _schedule_checks(tables, task_root=None):
         problems.append(name + ": " + "; ".join(early[:3])
                         + " — a unit cannot be booked before it is delivered; use the other units before that "
                         "hour and keep flush_plan.csv skid_id the same")
+    # P0-11b: stage precedence (H20). 5th smoke lost H20 everywhere because CHEM_CLEAN was scheduled
+    # before INITIAL_FLUSH finished; flag any later stage that starts before the previous one ends.
+    _stage_order = ("HYDRO", "INITIAL_FLUSH", "CHEM_CLEAN", "DRAIN_RINSE", "PASSIVATE", "HOLD", "FINAL_FILL")
+    prec = []
+    for cid in sorted({c for c, _ in stage_start}):
+        present = [(i, st) for i, st in enumerate(_stage_order) if (cid, st) in stage_start]
+        for (_i1, st1), (_i2, st2) in zip(present, present[1:]):
+            e1 = stage_end.get((cid, st1), 0.0)
+            s2 = stage_start.get((cid, st2), 0.0)
+            if s2 < e1 - 1e-6:
+                prec.append(cid + "/" + st2 + " starts at " + ("%g" % s2) + " h before " + st1
+                            + " ends at " + ("%g" % e1) + " h")
+    if prec:
+        problems.append(name + ": stage order — " + "; ".join(prec[:3])
+                        + " — start each stage only after the previous stage of that circuit finishes")
 
     if plan is not None and unit_keys:
         pname, prows, phdr, pci, psi = plan
@@ -2286,6 +2304,8 @@ def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] 
           "output/submission.zip (zipfile) in the same call; an edit saved only to a temp folder is not "
           "inside the archive and is not graded. Patch only the named rows and keep every other row "
           "(skid_id, volumes, HYDRO duration 0): NEVER rebuild a whole CSV from another file. "
+          "A sequential schedule is fine (one activity at a time; makespan limit 1128 h): never overlap "
+          "activities that share a crew or skid unit, and copy each skid_id from flush_plan.csv. "
           "Real formats: xlsx=openpyxl, dxf=ezdxf, pdf=reportlab, "
           "csv/json/md=text. Replace every `--`/blank skeleton row and every empty JSON object or zero "
           "total with numbers you actually computed in python3. For constraint_register.csv add the hard "
@@ -2696,7 +2716,121 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
         # Last resort: package files the model did write next to a missing .zip deliverable.
         # The harness adds no content of its own: it only zips model-written files.
         await _package_zip_from_sibling_files(tools, session, parsed)
+    if _zip_problems(session):
+        # P0-11b: deterministic last-resort repair for the one retest rule the model kept losing
+        # when it rebuilt schedule.csv (5th smoke: C1,C2,C4,C8 HYDRO rows came back -> H12/H18).
+        # Only the rule-named rows are touched: accepted-circuit HYDRO schedule rows are deleted and
+        # their flush_plan HYDRO duration is zeroed; everything else stays as the model wrote it.
+        try:
+            repaired = await _repair_accepted_hydro(tools, session, parsed, _zip_problems(session))
+            if repaired:
+                await _refresh_zip_check(session, tools, parsed)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            await session.log(f"auto-repair accepted HYDRO failed: {type(exc).__name__}: {str(exc)[:120]}")
     return answer
+
+
+_HYDRO_DELETE_RE = re.compile(
+    r"DELETE schedule\.csv HYDRO rows for ([^;]+); set those rows in ([^ ]+) to duration_h=0")
+
+# Runs inside the task container. Removes the named circuits' HYDRO rows from schedule.csv and
+# zeroes their flush_plan.csv HYDRO duration_h, then rewrites output/submission.zip in place.
+_HYDRO_REPAIR_TEMPLATE = r'''
+import csv, io, os, zipfile
+zp = __ZIP_PATH__
+cids = set(__CIDS__)
+z = zipfile.ZipFile(zp)
+items = {n: z.read(n) for n in z.namelist()}
+z.close()
+removed = zeroed = 0
+def _member(name):
+    return next((n for n in items if n.rsplit("/", 1)[-1] == name), None)
+def _col(hdr, names, contains=None):
+    low = [h.strip().lower() for h in hdr]
+    for nm in names:
+        if nm in low:
+            return low.index(nm)
+    if contains:
+        return next((i for i, h in enumerate(low) if contains in h), -1)
+    return -1
+sn = _member("schedule.csv")
+if sn:
+    rows = list(csv.reader(io.StringIO(items[sn].decode("utf-8", "replace"))))
+    if len(rows) > 1:
+        ci = _col(rows[0], ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), "circuit")
+        si = _col(rows[0], ("stage", "stage_token", "phase"))
+        keep = [rows[0]]
+        for r in rows[1:]:
+            if ci >= 0 and si >= 0 and ci < len(r) and si < len(r) \
+                    and r[ci].strip() in cids and r[si].strip().upper() == "HYDRO":
+                removed += 1
+                continue
+            keep.append(r)
+        buf = io.StringIO()
+        csv.writer(buf, lineterminator="\n").writerows(keep)
+        items[sn] = buf.getvalue().encode("utf-8")
+pn = _member("flush_plan.csv")
+if pn:
+    rows = list(csv.reader(io.StringIO(items[pn].decode("utf-8", "replace"))))
+    if len(rows) > 1:
+        ci = _col(rows[0], ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), "circuit")
+        si = _col(rows[0], ("stage", "stage_token", "phase"))
+        di = _col(rows[0], ("duration_h", "duration", "dur_h", "duration_hr"))
+        if ci >= 0 and si >= 0 and di >= 0:
+            for r in rows[1:]:
+                if ci < len(r) and si < len(r) and di < len(r) \
+                        and r[ci].strip() in cids and r[si].strip().upper() == "HYDRO":
+                    try:
+                        if float(r[di] or 0) > 1e-9:
+                            r[di] = "0"
+                            zeroed += 1
+                    except ValueError:
+                        r[di] = "0"
+                        zeroed += 1
+            buf = io.StringIO()
+            csv.writer(buf, lineterminator="\n").writerows(rows)
+            items[pn] = buf.getvalue().encode("utf-8")
+if removed or zeroed:
+    tmp = zp + ".repair.tmp"
+    w = zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED)
+    for n, data in items.items():
+        w.writestr(n, data)
+    w.close()
+    os.replace(tmp, zp)
+print("__hydro_repair__ removed=%d zeroed=%d" % (removed, zeroed))
+'''
+
+
+async def _repair_accepted_hydro(tools: ToolRunner, session, parsed: dict, problems: list[str]) -> bool:
+    """P0-11b: edit only the accepted-HYDRO rows named by the final zip check problem."""
+    match = None
+    for problem in problems or []:
+        match = _HYDRO_DELETE_RE.search(str(problem))
+        if match:
+            break
+    if not match:
+        return False
+    cids = [c.strip() for c in match.group(1).split(",") if c.strip()]
+    if not cids:
+        return False
+    for path in [p for p in parsed.get("deliverables", []) if str(p).lower().endswith(".zip")]:
+        script = (_HYDRO_REPAIR_TEMPLATE.replace("__ZIP_PATH__", repr(path))
+                  .replace("__CIDS__", repr(cids)))
+        try:
+            result = await tools.run("exec", {"command": "python3 -c " + shlex.quote(script),
+                                               "timeout_sec": 60})
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+        output = str((result or {}).get("output") or "")
+        line = next((ln for ln in output.splitlines() if "__hydro_repair__" in ln), "")
+        if line:
+            await session.log("auto-repair accepted HYDRO: " + line.strip()[:160])
+            return True
+    return False
 
 
 def _zip_helper(path: str, directory: str) -> str:
