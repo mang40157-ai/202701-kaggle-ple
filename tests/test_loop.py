@@ -968,6 +968,9 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hard requirement missing", joined)
         self.assertIn("clause", joined)
         self.assertIn("5.3.7", joined)
+        # P0-7c: 두 문제를 한 파일당 한 줄로 합치고 문서 코드·도움말은 한 번만 (메시지 비대화 회귀)
+        self.assertEqual(joined.count("Current document codes:"), 1)
+        self.assertLess(len(joined), 2200)
 
     def test_gate_prompt_keeps_the_p0_6_wording(self):
         """P0-7b: a register hint in the call-8 gate prompt changed the greedy trajectory (P0-7 smoke

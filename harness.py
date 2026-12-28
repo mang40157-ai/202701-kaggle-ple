@@ -778,14 +778,13 @@ def _current_doc_codes(docs):
 # governs count as not passed), so every register problem message names the real documents and the
 # row format instead of only saying that the row count is low.
 _REGISTER_HELP = (
-    "list every requirement you applied — one row per limit, dose, pH band, hold/circulation time, "
+    "list EVERY requirement you applied: one row per limit, dose, pH band, hold/circulation time, "
     "rinse endpoint, discharge cap, daily water allocation, equipment protection, test pressure and "
-    "milestone. Columns: document (the real document code from its filename, e.g. 23 25 16 or SW-01 — "
-    "never a generic word like SPEC), clause (section/table number as printed, e.g. 5.3.7, Table 6-1, "
-    "cl. 3.10 a), requirement, value (the number you used), items_bound. The register is scored on "
-    "recall: a hard requirement missing from it makes every family it governs count as not passed. "
-    "Cite only current documents that govern your scope (never a superseded, cancelled, out-of-scope "
-    "or non-adopted document)."
+    "milestone. Columns: document (real document code from its filename, e.g. 23 25 16 or SW-01 — "
+    "never SPEC), clause (e.g. 5.3.7, Table 6-1, cl. 3.10 a), requirement, value, items_bound. A hard "
+    "requirement missing from the register makes every family it governs count as not passed. Cite "
+    "only current documents that govern your scope (a superseded/cancelled/non-adopted document as a "
+    "row's authority fails the register)."
 )
 
 def _register_check(tables):
@@ -804,17 +803,15 @@ def _register_check(tables):
         if not any(k in norm for k in ("requirement", "value", "items_bound")):
             continue
         data = [r for r in rows[1:] if any(str(c).strip() for c in r)]
+        notes = []
         if len(data) < 3:
-            problems.append(
-                name + ": only " + str(len(data)) + " requirement row(s) — " + _REGISTER_HELP
-                + " Current document codes: " + ", ".join(codes))
+            notes.append("only " + str(len(data)) + " requirement row(s)")
         unmatched, superseded = [], []
         for idx, r in enumerate(data, 2):
             doc = str(r[di]).strip() if di < len(r) else ""
             clause = str(r[cl]).strip() if cl < len(r) else ""
             if _is_filler(doc) or _is_filler(clause):
-                problems.append(name + ": row " + str(idx) + " has no document/clause citation — "
-                                + _REGISTER_HELP)
+                notes.append("row " + str(idx) + " has no document/clause citation")
                 continue
             if not docs:
                 continue
@@ -824,14 +821,16 @@ def _register_check(tables):
             elif _SUPERSEDED_RE.search(match):
                 superseded.append(str(idx) + ":" + doc[:40] + " -> " + match[:60])
         if unmatched:
-            problems.append(
-                name + ": row(s) " + ", ".join(unmatched[:6]) + " cite a document that matches no task "
-                "document file — cite the real document code from the filename instead. Current document "
-                "codes: " + ", ".join(codes) + ". " + _REGISTER_HELP)
+            notes.append("row(s) " + ", ".join(unmatched[:6])
+                         + " cite a document that matches no task document file")
         if superseded:
-            problems.append(
-                name + ": row(s) " + ", ".join(superseded[:4]) + " cite a superseded/cancelled document — "
-                "cite the current revision instead (a single such row fails the register)")
+            notes.append("row(s) " + ", ".join(superseded[:4])
+                         + " cite a superseded/cancelled document — cite the current revision instead")
+        if notes:
+            # P0-7c: one combined line per file; the help text and document codes appear only once
+            # (the P0-7b smoke repeated them twice and the +1,000-token prompt cut calls 19-20).
+            problems.append(name + ": " + "; ".join(notes) + " — " + _REGISTER_HELP
+                            + " Current document codes: " + ", ".join(codes))
     return problems
 
 def _register_info(tables):
@@ -1083,13 +1082,11 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
           "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
           "and let the check run again. "
-          "For constraint_register.csv, list EVERY requirement you applied: one row per limit, dose, "
-          "pH band, hold/circulation time, rinse endpoint, discharge cap, daily water allocation, "
-          "equipment protection, test pressure and milestone — document code from the real filename "
-          "(e.g. 23 25 16, SW-01; never SPEC), clause/section/table number (e.g. 5.3.7, Table 6-1, "
-          "cl. 3.10 a), requirement, value used, items_bound. A hard requirement missing from the "
-          "register makes every family it governs count as not passed, so a 3-row register scores "
-          "almost nothing even when the rest of the package is right."
+          "For constraint_register.csv, list EVERY requirement you applied — one row per limit, dose, "
+          "pH, hold/circulation time, rinse endpoint, cap, allocation, protection, test pressure and "
+          "milestone — with the real document code (e.g. 23 25 16, SW-01; never SPEC), clause, "
+          "requirement, value and items_bound; a hard requirement missing from the register forfeits "
+          "every family it governs."
     )
 
 
