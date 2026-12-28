@@ -199,9 +199,18 @@ async def solve(session, model: ModelClient | None = None) -> str:
         offered = _gate_tools(tools.schemas()) if gate else tools.schemas()
         # 2026-12-28 P0-5b: predict the next call's input from the last reply (input + output) and
         # shrink the output cap once the window gets close (floor 512, see model.guarded_output_cap).
-        next_cap = (guarded_output_cap(next_input_estimate(
-            last_input_tokens, last_output_tokens, last_output_appended))
-            if last_input_tokens else None)
+        est_input = (next_input_estimate(last_input_tokens, last_output_tokens, last_output_appended)
+                     if last_input_tokens else 0)
+        # 2026-12-29 P0-9: when the window is nearly full (P0-8d: call 18 input 31,922 → output cap
+        # 623/512 → calls 18-20 cut off mid tool call and no edit landed), shorten older tool results
+        # so the remaining calls can still emit a full tool call. The last CONTEXT_RELIEF_KEEP tool
+        # messages stay intact.
+        if est_input and est_input > context_window() - CONTEXT_RELIEF_TRIGGER:
+            freed = _relieve_context(messages)
+            if freed:
+                est_input = max(0, est_input - freed)
+                await session.log(f"context relief at call {model_calls}: freed ~{freed} tokens")
+        next_cap = guarded_output_cap(est_input) if last_input_tokens else None
         if (last_input_tokens and not low_context_announced
                 and context_window() - last_input_tokens < LOW_CONTEXT_REMAINING):
             remaining = context_window() - last_input_tokens
@@ -674,6 +683,9 @@ def _stage_map(rows, want_schedule):
         norm = [_norm_key(h) for h in header]
         if not any(k in h for h in norm for k in _STAGE_PLAN_HINTS):
             return None
+    # P0-9: a HYDRO row with duration 0 (or blank) is "test not performed" (already accepted in the
+    # test record) and is read exactly as an omitted HYDRO row — it needs no schedule activity.
+    duri = -1 if want_schedule else _col(header, ("duration_h", "duration", "dur_h", "duration_hr"), ())
     out = {}
     for r in rows[1:]:
         if ci >= len(r) or si >= len(r):
@@ -682,6 +694,16 @@ def _stage_map(rows, want_schedule):
         stage = _norm_stage(r[si])
         if not cid or not stage or _is_filler(cid) or _is_filler(stage):
             continue
+        if not want_schedule and stage == "HYDRO" and duri >= 0:
+            raw_d = str(r[duri]).strip() if duri < len(r) else ""
+            dv = None
+            if raw_d and not _is_filler(raw_d):
+                try:
+                    dv = float(raw_d.replace(",", ""))
+                except ValueError:
+                    dv = None
+            if dv is None or abs(dv) <= 1e-9:
+                continue
         out.setdefault(cid, set()).add(stage)
     return out or None
 
@@ -1268,8 +1290,177 @@ def _schedule_checks(tables, task_root=None):
                                 + " more days (file an activity per day)")
     return problems
 
+# --- P0-9: hydrostatic test performed / not performed (CX-02 record + evidence on file) -----
+def _hydro_accepted(texts, files):
+    """Circuits recorded PASS in the hydrostatic test record whose cited chart file is on file."""
+    accepted = set()
+    for _fn, t in texts:
+        low = t.lower()
+        if "chart_record" not in low or "result" not in low or "circuit" not in low:
+            continue
+        try:
+            rows = list(csv.reader(io.StringIO(t)))
+        except Exception:
+            continue
+        if len(rows) < 2:
+            continue
+        hdr = [h.strip().lower() for h in rows[0]]
+        def _ix(*keys):
+            for i, h in enumerate(hdr):
+                if any(k in h for k in keys):
+                    return i
+            return -1
+        ci, ri, hi = _ix("circuit"), _ix("result"), _ix("chart")
+        if ci < 0 or ri < 0 or hi < 0:
+            continue
+        for r in rows[1:]:
+            if max(ci, ri, hi) >= len(r):
+                continue
+            m = re.search(r"\b(C\d+)\b", str(r[ci]))
+            if not m or str(r[ri]).strip().upper() != "PASS":
+                continue
+            chart = str(r[hi]).strip()
+            if chart and any(chart.lower() in nm.lower() for nm in files):
+                accepted.add(m.group(1))
+    return accepted
+
+def _hydro_spec(texts):
+    """(test pressure floor psig, hold hours) from the hydrostatic testing paragraph of the spec."""
+    want, hold_min = 0.0, None
+    for _fn, t in texts:
+        m = re.search(r"at\s+([\d.]+)\s+times the system operating pressure of\s+([\d.]+)\s*psig", t, re.I)
+        if m:
+            want = max(want, float(m.group(1)) * float(m.group(2)))
+        m = re.search(r"no case less than\s+([\d.]+)\s*psig", t, re.I)
+        if m:
+            want = max(want, float(m.group(1)))
+        m = re.search(r"held for not less than\s+([\d.]+)\s+minutes", t, re.I)
+        if m:
+            hold_min = float(m.group(1))
+    if want <= 0 or hold_min is None:
+        return None
+    return want, hold_min / 60.0
+
+def _hydro_checks(tables, task_root):
+    """P0-9: a circuit already accepted in the hydrostatic test record (CX-02 PASS with the chart it
+    cites on file) must not carry a performed HYDRO stage — a positive HYDRO span is read as a
+    retest and fails the discharge-quality and pressure-and-test families (grader: _hydro_row_not_
+    performed). A circuit with no accepted record must carry a real test: hold and pressure regime
+    read from the task spec, discharge route to sewer or haul."""
+    problems = []
+    texts = _task_doc_texts(task_root)
+    files = []
+    if task_root and os.path.isdir(task_root):
+        for cur, dirs, fns in os.walk(task_root):
+            dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+            files.extend(fns)
+    spec = _hydro_spec(texts)
+    if spec is None:
+        return problems
+    want, hold_h = spec
+    accepted = _hydro_accepted(texts, files)
+    try:
+        res["hydro_extract"] = {"accepted": sorted(accepted), "test_psig": want,
+                                "hold_h": hold_h, "charts_filed": len(files)}
+    except Exception:
+        pass
+    sched = plan = None
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        hdr = rows[0]
+        norm = [_norm_key(h) for h in hdr]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        if si < 0 or ci < 0:
+            continue
+        st_i, fi_i = _time_cols(hdr)
+        if st_i >= 0 and fi_i >= 0 and sched is None:
+            sched = (name, rows, hdr, ci, si, st_i, fi_i)
+        elif st_i < 0 and plan is None and any(k in h for h in norm for k in _STAGE_PLAN_HINTS):
+            plan = (name, rows, hdr, ci, si)
+    if plan is None:
+        return problems
+    pname, prows, phdr, pci, psi = plan
+
+    def _num_at(row, i):
+        if row is None or i < 0 or i >= len(row):
+            return None
+        try:
+            return float(str(row[i]).replace(",", "").strip())
+        except (TypeError, ValueError):
+            return None
+
+    di = _col(phdr, ("duration_h", "duration", "dur_h", "duration_hr"), ())
+    pi = _col(phdr, ("test_pressure_psig", "test_pressure", "pressure_psig"), ("test_pressure",))
+    ri = _col(phdr, ("discharge_route", "route"), ("discharge_route",))
+    plan_h, circuits = {}, set()
+    for r in prows[1:]:
+        if pci >= len(r) or psi >= len(r):
+            continue
+        cid = str(r[pci]).strip()
+        if not cid or _is_filler(cid):
+            continue
+        circuits.add(cid)
+        if _canon_stage_key(r[psi]) == "HYDRO":
+            plan_h[cid] = r
+    span, end, chem_start = {}, {}, {}
+    if sched is not None:
+        _sn, srows, _sh, sci, ssi, sst, sfi = sched
+        for r in srows[1:]:
+            if sci >= len(r) or ssi >= len(r) or sst >= len(r) or sfi >= len(r):
+                continue
+            cid = str(r[sci]).strip()
+            tok = _canon_stage_key(r[ssi])
+            try:
+                s0 = float(str(r[sst]).replace(",", "").strip())
+                f0 = float(str(r[sfi]).replace(",", "").strip())
+            except (TypeError, ValueError):
+                continue
+            if tok == "HYDRO" and f0 > s0:
+                span[cid] = span.get(cid, 0.0) + (f0 - s0)
+                end[cid] = max(end.get(cid, f0), f0)
+            elif tok == "CHEM_CLEAN":
+                chem_start[cid] = min(chem_start.get(cid, s0), s0)
+    if not circuits:
+        return problems
+    bad_accepted = []
+    for cid in sorted(circuits & accepted):
+        row = plan_h.get(cid)
+        pd = _num_at(row, di)
+        if (pd is not None and pd > 1e-9) or span.get(cid, 0.0) > 1e-9:
+            bad_accepted.append(cid)
+    if bad_accepted:
+        problems.append(pname + ": " + ",".join(bad_accepted) + " HYDRO is already accepted in the test "
+                        "record (its pressure chart is on file) and must not be retested — delete their "
+                        "schedule HYDRO rows and set flush_plan HYDRO duration 0 (a positive HYDRO span "
+                        "is read as a retest and breaks H12/H18)")
+    bad_owed = []
+    for cid in sorted(circuits - accepted):
+        row = plan_h.get(cid)
+        d = _num_at(row, di)
+        p = _num_at(row, pi)
+        route = str(row[ri]).strip().upper() if row is not None and 0 <= ri < len(row) else ""
+        ok = (d is not None and d >= hold_h - 0.01
+              and p is not None and p >= want - 1e-6
+              and ("SEWER" in route or "HAUL" in route)
+              and span.get(cid, 0.0) >= hold_h - 0.01
+              and (cid not in chem_start or cid not in end or end[cid] <= chem_start[cid] + 1e-3))
+        if not ok:
+            bad_owed.append(cid)
+    if bad_owed:
+        problems.append(pname + ": " + ",".join(bad_owed) + " have no accepted hydrostatic test on file "
+                        "(the chart their test record cites is not filed) — set their HYDRO row to "
+                        "duration >=%g h, test_pressure >=%.1f psig, discharge_route SEWER, and a "
+                        "schedule HYDRO activity >=%g h finishing before CHEM_CLEAN" % (hold_h, want, hold_h))
+    return problems
+
 def _cross_checks(tables, task_root=None):
     problems = []
+    try:
+        problems.extend(_hydro_checks(tables, task_root))
+    except Exception as exc:
+        problems.append("hydro check failed: " + str(exc)[:100])
     try:
         problems.extend(_stage_coverage(tables))
     except Exception as exc:
@@ -1449,6 +1640,9 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
             problems.append(f"{posixpath.basename(path)}: check returned no result")
             continue
         report[path] = payload
+        ex = payload.get("hydro_extract")
+        if isinstance(ex, dict):
+            await session.log("P0-9 extract: " + json.dumps(ex, ensure_ascii=False)[:200])
         for name in payload.get("missing", []):
             problems.append(f"{name} missing from {posixpath.basename(path)}")
         for item in payload.get("invalid", []):
@@ -1482,60 +1676,49 @@ def _pivot_prompt(signature: str) -> str:
 
 def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
     left = max(0, MAX_MODEL_CALLS - model_calls)
+    # P0-9: compressed (1,445 -> ~950 chars) — two consecutive zip messages in P0-8d pushed the
+    # input to 31,922/32,768 tokens and calls 18-20 were cut off before they could edit anything.
     return (
-        "SUBMISSION CHECK FAILED. The archive exists but is not a complete submission yet: "
+        "SUBMISSION CHECK FAILED — the archive is not a complete submission yet: "
         + "; ".join(problems[:8])
-        + f". Fix every item now (you have {left} model calls left): put each missing file inside the "
-          "archive at its named path in the real format the task asks for — xlsx = openpyxl workbook "
-          "(not a CSV renamed to .xlsx), dxf = ezdxf drawing, pdf = reportlab/PDF, markdown/csv = text — "
-          "and rebuild the zip. Replace every `--`/blank skeleton row and every empty JSON object or "
-          "zero total with numbers you actually computed in python3 (exec) or `calculate`. "
-          "Do not stop with a partial package. "
-          "IMPORTANT — keep every fix SHORT: do NOT rewrite all the files in one large exec heredoc "
-          "(it is cut off at the output limit and the zip is never rebuilt). Fix ONLY the files named in "
-          "the items above, one short call at a time: a small `write_file` patch (append=true for added "
-          "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
-          "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
-          "in the SAME exec call and let the check run again — an edit saved only to a temp folder is "
-          "not inside the archive and is not graded. "
-          "For constraint_register.csv add the hard rows listed above with the real document code "
-          "(never SPEC), clause, requirement, value and items_bound; a hard requirement missing from "
-          "the register forfeits every family it governs. Use only stdlib csv/json/zipfile and openpyxl "
-          "— pandas is NOT installed."
+        + f". Fix every item now ({left} model calls left) and rebuild the zip in the SAME exec call. "
+          "Keep each fix SHORT — do NOT rewrite all the files in one large exec heredoc (it is cut off): "
+          "Fix ONLY the files named above, one short call each — a small write_file patch (append=true for "
+          "rows) or a python3 script under ~15 lines that reads the member, edits it and rebuilds "
+          "output/submission.zip (zipfile) in the same call; an edit saved only to a temp folder is not "
+          "inside the archive and is not graded. Real formats: xlsx=openpyxl, dxf=ezdxf, pdf=reportlab, "
+          "csv/json/md=text. Replace every `--`/blank skeleton row and every empty JSON object or zero "
+          "total with numbers you actually computed in python3. For constraint_register.csv add the hard "
+          "rows listed above with the real document code (never SPEC), clause, value and items_bound — "
+          "a hard requirement missing from the register forfeits every family it governs. Use stdlib "
+          "csv/json/zipfile + openpyxl; pandas is NOT installed."
     )
 
 
 def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> str:
     # 2026-12-22 밤샘 4차(페이블 지적): "PASSED"라는 말이 완료로 읽혀 모델이 멈췄다.
     # 형식·행 검사만 통과했다는 점과 아직 내용은 채점 전이라는 점을 분명히 한다.
+    # P0-9: compressed (1,097 -> ~700 chars) for context headroom.
     reg = ""
     if isinstance(register_info, dict):
         rows = register_info.get("rows")
         docs = register_info.get("documents") or []
         if isinstance(rows, int) and rows < 10:
             reg = (f" Your constraint_register.csv has only {rows} row(s) citing {len(docs)} document(s) "
-                   f"({', '.join(docs[:5]) or 'none'}). The register is scored on recall: a hard requirement "
-                   "missing from it makes every family it governs count as not passed. Add one row for "
-                   "every requirement you applied — limits, doses, pH bands, hold/circulation times, rinse "
-                   "endpoint, discharge cap, daily water allocation, protection, test pressure and milestone "
-                   "— especially the discharge authorisation volume cap and the turnover milestone if not yet "
-                   "listed — with the real document code from its filename, clause/section/table number, "
-                   "requirement, value used and items_bound (stdlib csv/json/zipfile or openpyxl; pandas is "
-                   "NOT installed).")
+                   f"({', '.join(docs[:5]) or 'none'}): the register is scored on recall and a hard requirement "
+                   "missing from it makes every family it governs not passed. Add one row for every "
+                   "requirement you applied — real document code, clause, requirement, value and items_bound "
+                   "(stdlib csv/json/zipfile or openpyxl; pandas is NOT installed).")
     return (
-        "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the submission "
-        "archive, opens, and holds data rows. The grader still checks the engineering values inside "
-        "those files (computed numbers, schedule rows, constraint-register clauses, design-basis "
-        "conflicts). Only values you actually computed — with python3 in `exec` or `calculate` — "
-        "count: a CSV whose data rows are `--`/blank skeletons (an unfilled template) or a JSON of "
-        "empty objects and zero totals is not a submission and scores zero; `--`/N/A is only for a "
-        "cell a row genuinely does not use (e.g. skid/flow columns on HYDRO or HOLD rows). "
-        f"You still have {calls_left} model calls: use them to compute and fill the real values in "
-        "every table — every circuit, stage, scenario, wall line, station and cost row the task asks "
-        "for, not one representative row per sheet — keep the files consistent, rebuild the archive "
-        "after each change, and do not stop with placeholder rows or a short summary while calls remain. "
-        "Keep every change short (a small write_file patch or a command under ~15 lines) so it is not "
-        "cut off at the output limit." + reg
+        "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the archive and holds "
+        "data rows, but the grader still checks the engineering values inside those files. Only values you "
+        "actually computed with python3 in `exec` or `calculate` count: a CSV whose data rows are "
+        "`--`/blank skeletons (an unfilled template) or a JSON of empty objects and zero totals is not a "
+        "submission and scores zero; `--`/N/A is only for a cell a row genuinely does not use. "
+        f"You still have {calls_left} model calls: fill the real computed values in every table for every "
+        "circuit and stage, keep the files consistent, rebuild the archive after each change, and do not "
+        "stop while calls remain. Keep each change short (a write_file patch or a command under ~15 lines) "
+        "so it is not cut off." + reg
     )
 
 
@@ -1594,6 +1777,35 @@ def _low_context_prompt(remaining_tokens: int) -> str:
         "patches with write_file (append=true, a few lines each) or a short exec command (under ~10 lines), "
         "keep the chat reply to one or two sentences, and finish."
     )
+
+
+# P0-9: context relief. P0-8d reached 31,922/32,768 input tokens at call 18, the output cap fell to its
+# 512-token floor and calls 18-20 were cut off in the middle of a tool call (no edit landed). When the
+# predicted next input passes `window - CONTEXT_RELIEF_TRIGGER`, older tool results (all but the last
+# CONTEXT_RELIEF_KEEP tool messages) are shortened to a head + tail with a note; the model can re-run
+# the command if it needs the content again.
+CONTEXT_RELIEF_TRIGGER = 3500
+CONTEXT_RELIEF_KEEP = 4
+CONTEXT_RELIEF_MIN_CHARS = 1500
+
+
+def _relieve_context(messages: list[dict], keep_recent: int = CONTEXT_RELIEF_KEEP) -> int:
+    """Shorten older tool results in place; returns the estimated number of tokens freed."""
+    tool_idx = [i for i, m in enumerate(messages)
+                if isinstance(m, dict) and m.get("role") == "tool"]
+    keep = set(tool_idx[-keep_recent:]) if keep_recent > 0 else set()
+    freed = 0
+    for i in tool_idx:
+        if i in keep:
+            continue
+        content = str(messages[i].get("content") or "")
+        if len(content) <= CONTEXT_RELIEF_MIN_CHARS:
+            continue
+        new = (content[:500] + "\n…[older tool output shortened to free context — re-run the command if "
+               "you need it again]\n" + content[-300:])
+        freed += max(0, (len(content) - len(new)) // 4)
+        messages[i]["content"] = new
+    return freed
 
 
 def _should_nudge_write(parsed: dict, session, model_calls: int, started_at: float) -> bool:

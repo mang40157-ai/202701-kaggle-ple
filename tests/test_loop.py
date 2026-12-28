@@ -1103,6 +1103,27 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guarded_output_cap(31_500, base_cap=2800), 512)
         self.assertEqual(guarded_output_cap(40_000, base_cap=2800), 512)
 
+    def test_context_relief_shortens_only_older_tool_results(self):
+        import harness
+
+        big = "x" * 3000
+        messages = [{"role": "system", "content": "sys"}]
+        for i in range(6):
+            messages.append({"role": "assistant", "content": "", "tool_calls": []})
+            messages.append({"role": "tool", "tool_call_id": "c%d" % i, "content": big})
+        freed = harness._relieve_context(messages)
+        self.assertGreater(freed, 0)
+        tools = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual(len(tools[-1]["content"]), 3000)      # recent results stay intact
+        self.assertEqual(len(tools[-4]["content"]), 3000)
+        self.assertLess(len(tools[0]["content"]), 1200)       # old results are shortened
+        self.assertIn("re-run the command", tools[0]["content"])
+        self.assertEqual(tools[0]["content"][:500], "x" * 500)  # head kept
+        self.assertEqual(len(messages[0]["content"]), 3)        # non-tool messages untouched
+        # small tool results are left alone
+        small = [{"role": "tool", "content": "y" * 200}]
+        self.assertEqual(harness._relieve_context(small), 0)
+
 
 class P08ScheduleGateTest(unittest.TestCase):
     """P0-8: the zip check now reads the rented unit ids, delivery hours, crew limit and daily
@@ -1263,6 +1284,144 @@ class P08ScheduleGateTest(unittest.TestCase):
         self.assertIn("flush_plan.csv: lists only C1", joined)
         self.assertIn("restore the missing circuit rows", joined)
         self.assertIn("keep the full member", joined)
+
+class P09HydroGateTest(unittest.TestCase):
+    """P0-9: HYDRO performed / not performed. The zip check reads the hydrostatic test record (CX-02
+    csv: chart_record, result) and checks the cited chart file is filed (01 91 13 cl.1.3): a PASS with
+    its chart on file is accepted and must not carry a positive HYDRO span (a retest breaks H12/H18);
+    a circuit without an accepted record must carry a real HYDRO (test pressure and hold read from the
+    23 21 16 spec paragraph, discharge route to sewer/haul, activity finishing before CHEM_CLEAN)."""
+
+    SPEC = ("SECTION 23 21 16 - HYDRONIC PIPING\n"
+            "3.3 HYDROSTATIC TESTING\n"
+            "Test each circuit hydrostatically at 1.5 times the system operating pressure of 85 psig, "
+            "and in no case less than 125 psig, held for not less than 120 minutes with no loss of pressure "
+            "and no visible leakage.\n"
+            "Circuits recorded as tested and accepted in CX-02 shall not be retested; any circuit not so "
+            "recorded shall be tested before chemical cleaning begins.")
+    CX02 = ("circuit_tie_in,test_date,test_medium,test_pressure_psig,hold_minutes,result,witness,chart_record\n"
+            "TI-C1-01 / TI-C1-02,2026-06-22,water,127.5,120,PASS,\"R. Aldana, CxA\",TR-0412\n"
+            "TI-C2-01 / TI-C2-02,2026-06-23,water,127.5,120,PASS,\"R. Aldana, CxA\",TR-0413\n")
+    HDR = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,duration_h,discharge_route,test_pressure_psig\n")
+    SHDR = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n")
+
+    @staticmethod
+    def _docx_bytes(text: str) -> bytes:
+        import io
+        import zipfile
+        body = "".join("<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % ln for ln in text.splitlines())
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body>' + body + '</w:body></w:document>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", xml)
+        return buf.getvalue()
+
+    def _check(self, files: dict, charts=("TR-0412_Hydrostatic_Pressure_Chart.pdf",), cx02=None, spec=True):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            comm = os.path.join(td, "commissioning")
+            spec_dir = os.path.join(td, "specs")
+            os.makedirs(comm)
+            os.makedirs(spec_dir)
+            if spec:
+                with open(os.path.join(spec_dir, "23_21_16_Hydronic_Piping_Rev3.docx"), "wb") as fh:
+                    fh.write(self._docx_bytes(self.SPEC))
+            with open(os.path.join(comm, "CX-02_Hydrostatic_Test_Record_partial.csv"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(self.CX02 if cx02 is None else cx02)
+            for cname in charts:
+                with open(os.path.join(comm, cname), "wb") as fh:
+                    fh.write(b"%PDF-1.3\n%%EOF")
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_accepted_circuit_scheduled_for_hydro_is_rejected(self):
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,10,SEWER,0\n"
+                "C2,HYDRO,NONE,0,,2,SEWER,127.5\n"
+                "C2,INITIAL_FLUSH,FS-600-B,1,50,10,SEWER,0\n")
+        sched = (self.SHDR +
+                 "A1,C1,HYDRO,0,10,NONE,CREW-1,0\n"
+                 "A2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1,0\n"
+                 "A3,C2,HYDRO,20,22,NONE,CREW-2,0\n"
+                 "A4,C2,CHEM_CLEAN,22,32,FS-600-B,CREW-2,0\n"
+                 "A5,C2,INITIAL_FLUSH,32,42,FS-600-B,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("C1 HYDRO is already accepted in the test record", joined)
+        self.assertIn("delete their schedule HYDRO rows", joined)
+        self.assertNotIn("C2 have no accepted hydrostatic test", joined)
+
+    def test_circuit_without_filed_chart_needs_a_real_test(self):
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,10,SEWER,0\n"
+                "C2,HYDRO,NONE,0,,0,NONE,0\n"
+                "C2,INITIAL_FLUSH,FS-600-B,1,50,10,SEWER,0\n")
+        sched = (self.SHDR +
+                 "A1,C1,INITIAL_FLUSH,0,10,FS-600-A,CREW-1,0\n"
+                 "A2,C2,INITIAL_FLUSH,10,20,FS-600-B,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("C2 have no accepted hydrostatic test on file", joined)
+        self.assertIn("duration >=2 h", joined)
+        self.assertIn("test_pressure >=127.5 psig", joined)
+        self.assertIn("discharge_route SEWER", joined)
+        self.assertNotIn("C1 HYDRO is already accepted", joined)
+
+    def test_valid_test_and_zero_duration_accepted_rows_pass(self):
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,10,SEWER,0\n"
+                "C2,HYDRO,NONE,0,,2,SEWER,127.5\n"
+                "C2,INITIAL_FLUSH,FS-600-B,1,50,10,SEWER,0\n")
+        sched = (self.SHDR +
+                 "A1,C1,INITIAL_FLUSH,0,10,FS-600-A,CREW-1,0\n"
+                 "A2,C2,HYDRO,10,12,NONE,CREW-2,0\n"
+                 "A3,C2,CHEM_CLEAN,12,22,FS-600-B,CREW-2,0\n"
+                 "A4,C2,INITIAL_FLUSH,22,32,FS-600-B,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertNotIn("HYDRO", joined)
+
+    def test_pressure_below_the_spec_regime_is_rejected(self):
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,10,SEWER,0\n"
+                "C2,HYDRO,NONE,0,,2,SEWER,100\n"
+                "C2,INITIAL_FLUSH,FS-600-B,1,50,10,SEWER,0\n")
+        sched = (self.SHDR +
+                 "A1,C1,INITIAL_FLUSH,0,10,FS-600-A,CREW-1,0\n"
+                 "A2,C2,HYDRO,10,12,NONE,CREW-2,0\n"
+                 "A3,C2,CHEM_CLEAN,12,22,FS-600-B,CREW-2,0\n"
+                 "A4,C2,INITIAL_FLUSH,22,32,FS-600-B,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("C2 have no accepted hydrostatic test on file", joined)
+
+    def test_without_hydro_spec_in_docs_the_check_is_skipped(self):
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C2,HYDRO,NONE,0,,0,NONE,0\n")
+        sched = self.SHDR + "A1,C1,INITIAL_FLUSH,0,10,FS-600-A,CREW-1,0\n"
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched},
+                                           spec=False)["invalid"])
+        self.assertNotIn("hydrostatic test", joined)
+        self.assertNotIn("HYDRO is already accepted", joined)
 
 
 if __name__ == "__main__":
