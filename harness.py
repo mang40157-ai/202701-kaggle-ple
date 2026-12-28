@@ -713,9 +713,43 @@ def _stage_coverage(tables):
             shown = ", ".join(cids[:8]) + (" ..." if len(cids) > 8 else "")
             problems.append(
                 sched_name + ": no schedule activity for stage " + stage + " on circuit(s) " + shown
-                + " — " + plan_name + " lists this stage for them, so add " + sched_name
-                + " row(s) with stage " + stage + " (with start_h and finish_h) or remove the stage from "
-                + plan_name)
+                + " — " + plan_name + " lists it; add " + sched_name + " row(s) with stage " + stage
+                + " (start_h, finish_h) or drop the stage from " + plan_name)
+    return problems
+
+def _circuit_coverage(tables):
+    """P0-8d: every plan/schedule table must list the same circuits — a rewrite that is cut off
+    or overwrites a member leaves a circuit with no rows and the grader scores it 0."""
+    problems = []
+    seen = {}
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        hdr = rows[0]
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        if ci < 0 or si < 0:
+            continue
+        cids = set()
+        for r in rows[1:]:
+            if ci < len(r):
+                v = str(r[ci]).strip()
+                if v and not _is_filler(v):
+                    cids.add(v)
+        if cids:
+            seen[name] = cids
+    if len(seen) < 2:
+        return problems
+    allc = set().union(*seen.values())
+    if len(allc) < 2:
+        return problems
+    for name, cids in seen.items():
+        miss = sorted(allc - cids)
+        if miss:
+            problems.append(name + ": lists only " + ", ".join(sorted(cids)[:6]) + " but the other tables list "
+                            + ", ".join(sorted(allc)[:10]) + " — restore the missing circuit rows (a circuit "
+                            "with no plan row scores 0; append rows, keep the full member)")
+    return problems
     return problems
 
 def _documents(root):
@@ -1150,7 +1184,7 @@ def _schedule_checks(tables, task_root=None):
             problems.append(name + ": " + label + " " + str(label_id) + " is double-booked on "
                             + "; ".join(shown)
                             + (" (+%d more)" % (len(pairs) - 2) if len(pairs) > 2 else "")
-                            + " — a crew or unit attends one activity at a time; stagger them across "
+                            + " — stagger activities across "
                             + (("the " + str(crew_limit) + " crews and the rented units") if crew_limit
                                else "the rented units"))
     if early:
@@ -1240,6 +1274,10 @@ def _cross_checks(tables, task_root=None):
         problems.extend(_stage_coverage(tables))
     except Exception as exc:
         problems.append("stage consistency check failed: " + str(exc)[:100])
+    try:
+        problems.extend(_circuit_coverage(tables))
+    except Exception as exc:
+        problems.append("circuit coverage check failed: " + str(exc)[:100])
     try:
         problems.extend(_register_check(tables))
     except Exception as exc:
@@ -1509,9 +1547,9 @@ def _zip_stale_prompt(problems: list[str], model_calls: int) -> str:
         "SUBMISSION ARCHIVE UNCHANGED — the check still reports the same problems: "
         + "; ".join(str(p)[:90] for p in problems[:2])
         + ". An edit saved outside the archive (e.g. in submission_temp/) is not inside "
-          "output/submission.zip and is not graded. In your next exec call, edit the member AND "
-          f"rebuild the zip in the SAME script (zipfile.ZipFile(path, 'w')), then the check runs again "
-          f"({left} model calls left)."
+          "output/submission.zip and is not graded. In your next exec call, patch the member (append rows; "
+          f"keep every existing row) AND rebuild the zip in the SAME script (zipfile.ZipFile(path, 'w')), "
+          f"then the check runs again ({left} model calls left)."
     )
 
 

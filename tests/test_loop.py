@@ -1251,6 +1251,19 @@ class P08ScheduleGateTest(unittest.TestCase):
         result = self._check({"flush_plan.csv": plan, "schedule.csv": sched}, docs={})
         self.assertEqual(result["invalid"], [])
 
+    def test_a_table_that_lost_circuits_in_a_truncated_rewrite_is_rejected(self):
+        """P0-8c: a cut-off exec rewrote flush_plan.csv with only C1,C2 (604 B) → grader P=0 for
+        C3..C8 (valid 0.0). The cross-table circuit set must be flagged."""
+        plan = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n")
+        sched = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+                 "ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1,30000\n"
+                 "ACT-3,C2,INITIAL_FLUSH,20,30,FS-600-B,CREW-2,30000\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("flush_plan.csv: lists only C1", joined)
+        self.assertIn("restore the missing circuit rows", joined)
+        self.assertIn("keep the full member", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
