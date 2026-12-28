@@ -61,5 +61,26 @@ class DoneReasonTest(unittest.TestCase):
         self.assertEqual(out["usage"]["completion_tokens"], 1600)
 
 
+class NumCtxEnvTest(unittest.TestCase):
+    """P0-7d: the local proxy's context window can be raised for a smoke without changing the default."""
+
+    def test_default_is_32768_and_env_raises_it(self):
+        import importlib
+        import os
+        from unittest.mock import patch
+
+        self.assertEqual(proxy.NUM_CTX, 32768)
+        saved_argv = sys.argv
+        sys.argv = [sys.argv[0]]
+        try:
+            with patch.dict(os.environ, {"PLE_PROXY_NUM_CTX": "49152"}):
+                reloaded = importlib.reload(proxy)
+            self.assertEqual(reloaded.NUM_CTX, 49152)
+            importlib.reload(proxy)
+            self.assertEqual(proxy.NUM_CTX, 32768)
+        finally:
+            sys.argv = saved_argv
+
+
 if __name__ == "__main__":
     unittest.main()

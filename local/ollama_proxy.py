@@ -29,7 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REPO = pathlib.Path(__file__).resolve().parent.parent
 OLLAMA = "http://127.0.0.1:11434"
 MODEL_NAME = "gemma-4-26b"          # the name submission.yaml asks the proxy for
-NUM_CTX = 32768
+# 2026-12-28 P0-7d: context window for local smoke runs. Measured on the RTX 3060: 49,152 loads in
+# ~22 s with 279 MiB GPU memory free; 65,536 leaves only ~86 MiB (too tight). Default stays 32,768
+# so the committed entry is unchanged; a local smoke passes PLE_PROXY_NUM_CTX=49152 (and matching
+# PLE_CONTEXT_WINDOW=49152 in the harness env).
+NUM_CTX = int(os.environ.get("PLE_PROXY_NUM_CTX") or "32768")
 TAG = sys.argv[1] if len(sys.argv) > 1 else "gemma4:26b"
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 4000
 # 2026-12-27: gemma4:26b has thinking on by default in Ollama; thinking alone can eat the
