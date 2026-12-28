@@ -505,6 +505,46 @@ class ZipSubmissionTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("zip check at call 1: ok" in entry for entry in session.logs))
         self.assertIn("Submission check: ok", final)
 
+    async def test_unchanged_archive_after_a_patch_gets_a_stale_rebuild_nudge(self):
+        """P0-8b: the model edited submission_temp/*.csv but never rebuilt the zip; the check
+        returned the same problems and no prompt was injected. A short nudge must tell it to
+        rebuild the archive in the same exec call."""
+        import harness as harness_module
+        old_gate = harness_module.WRITE_GATE_CALL
+        old_calls = harness_module.MAX_MODEL_CALLS
+        harness_module.WRITE_GATE_CALL = 1
+        harness_module.MAX_MODEL_CALLS = 3
+        try:
+            session = ZipFakeSession(self.INSTRUCTION)
+            failing = {"zip": "/app/proj/output/submission.zip", "missing": ["table.csv"],
+                       "invalid": ["report.md: empty file"], "members": {"report.md": 0}}
+            session.zip_checks = [dict(failing) for _ in range(6)]
+            edit = ToolCall(id="call_2", name="exec", arguments=json.dumps(
+                {"command": "python3 - <<'PY'\n# write submission_temp/table.csv\nPY", "timeout_sec": 30}))
+            model = ScriptedModel([
+                Reply(tool_calls=[write_call("/app/proj/output/submission.zip", "PK")], finish_reason="tool_calls"),
+                Reply(tool_calls=[edit], finish_reason="tool_calls"),
+                Reply(content="Done."),
+                Reply(content="Done."),
+                Reply(content="Done."),
+                Reply(content="Done."),
+            ])
+            final = await solve(session, model)
+        finally:
+            harness_module.WRITE_GATE_CALL = old_gate
+            harness_module.MAX_MODEL_CALLS = old_calls
+        third = " ".join(str(m.get("content", "")) for m in model.calls[2])
+        self.assertIn("SUBMISSION ARCHIVE UNCHANGED", third)
+        self.assertIn("submission_temp", third)
+        self.assertIn("SAME script", third)
+        self.assertIn("zipfile.ZipFile", third)
+        self.assertTrue(any("archive unchanged, stale nudge" in entry for entry in session.logs))
+        # a direct unit check of the prompt text
+        p = harness_module._zip_stale_prompt(["table.csv: missing"], 16)
+        self.assertIn("SUBMISSION ARCHIVE UNCHANGED", p)
+        self.assertIn("table.csv: missing", p)
+        self.assertIn("%d model calls left" % max(0, harness_module.MAX_MODEL_CALLS - 16), p)
+
     async def test_empty_sheet_problem_keeps_gate_and_refuses_answer(self):
         import harness as harness_module
         old_gate = harness_module.WRITE_GATE_CALL

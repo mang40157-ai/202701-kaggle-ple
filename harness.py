@@ -172,6 +172,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     last_write_nudge = -99
     gate_announced = False
     refused_answers = 0
+    stale_nudges = 0
     last_tool_error = ""
     tool_error_repeat = 0
     truncated_tool_rounds = 0
@@ -283,6 +284,14 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     if after_zip != before_problems:
                         messages.append({"role": "user", "content": _zip_fix_prompt(after_zip, model_calls)})
                         await session.log(f"zip check at call {model_calls}: " + "; ".join(after_zip[:6]))
+                    elif before_state.get("checked") and stale_nudges < 3:
+                        # P0-8b: the model edited submission_temp/*.csv but never rebuilt the archive,
+                        # so the check kept returning the same problems and no prompt was injected.
+                        blob = " ".join(str(getattr(c, "arguments", "") or "") for c in reply.tool_calls)
+                        if any(k in blob for k in ("submission", "zipfile", "zip")):
+                            stale_nudges += 1
+                            messages.append({"role": "user", "content": _zip_stale_prompt(after_zip, model_calls)})
+                            await session.log(f"zip check at call {model_calls}: archive unchanged, stale nudge")
                 elif after_ok and not before_ok:
                     calls_left = max(0, MAX_MODEL_CALLS - model_calls)
                     if calls_left > 0:
@@ -1449,7 +1458,8 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "the items above, one short call at a time: a small `write_file` patch (append=true for added "
           "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
           "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
-          "and let the check run again. "
+          "in the SAME exec call and let the check run again — an edit saved only to a temp folder is "
+          "not inside the archive and is not graded. "
           "For constraint_register.csv add the hard rows listed above with the real document code "
           "(never SPEC), clause, requirement, value and items_bound; a hard requirement missing from "
           "the register forfeits every family it governs. Use only stdlib csv/json/zipfile and openpyxl "
@@ -1488,6 +1498,20 @@ def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> st
         "after each change, and do not stop with placeholder rows or a short summary while calls remain. "
         "Keep every change short (a small write_file patch or a command under ~15 lines) so it is not "
         "cut off at the output limit." + reg
+    )
+
+
+def _zip_stale_prompt(problems: list[str], model_calls: int) -> str:
+    """P0-8b: the archive gave the same problems as the previous check — the last edit never
+    reached output/submission.zip (it was saved to a temp folder or the rebuild was skipped)."""
+    left = max(0, MAX_MODEL_CALLS - model_calls)
+    return (
+        "SUBMISSION ARCHIVE UNCHANGED — the check still reports the same problems: "
+        + "; ".join(str(p)[:90] for p in problems[:2])
+        + ". An edit saved outside the archive (e.g. in submission_temp/) is not inside "
+          "output/submission.zip and is not graded. In your next exec call, edit the member AND "
+          f"rebuild the zip in the SAME script (zipfile.ZipFile(path, 'w')), then the check runs again "
+          f"({left} model calls left)."
     )
 
 
