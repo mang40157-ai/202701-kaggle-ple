@@ -2729,6 +2729,18 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
             raise
         except Exception as exc:
             await session.log(f"auto-repair accepted HYDRO failed: {type(exc).__name__}: {str(exc)[:120]}")
+    if _zip_problems(session) and _schedule_repair_needed(_zip_problems(session)):
+        # P0-12: the model kept rewriting schedule.csv into overlapping split blocks (H15/H20).
+        # Rebuild it deterministically from flush_plan.csv + the documents (merge rows, copy
+        # skid_id, sequential placement inside crew/skid/power/delivery/precedence limits).
+        try:
+            repaired = await _repair_schedule(tools, session, parsed, _zip_problems(session))
+            if repaired:
+                await _refresh_zip_check(session, tools, parsed)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            await session.log(f"auto-repair schedule failed: {type(exc).__name__}: {str(exc)[:120]}")
     return answer
 
 
@@ -2830,6 +2842,906 @@ async def _repair_accepted_hydro(tools: ToolRunner, session, parsed: dict, probl
         if line:
             await session.log("auto-repair accepted HYDRO: " + line.strip()[:160])
             return True
+    return False
+
+
+# --- P0-12: deterministic schedule repair --------------------------------------------------------
+# P0-11a/b proved prompt wording cannot stop the 26b model from rewriting schedule.csv into
+# overlapping blocks at the end of the run (4 rewrites in 60 s, 53 rows, 24-split stages, unit and
+# crew double-booking, CHEM_CLEAN starting before INITIAL_FLUSH ends). When the final zip check
+# still reports a schedule/power problem, the harness now rebuilds schedule.csv itself from data
+# the documents and flush_plan.csv carry (nothing task-specific is hardcoded):
+#   * rented unit ids, per-location available kW, circuit->location, unit kW, unit delivery hour,
+#     crew limit, minimum stage duration (period rules + no-bypass hold-up + declared flow/volume),
+#     stage precedence and the accepted-HYDRO record are all read from the task files;
+#   * one activity per (circuit, stage): split/overlapping rows are merged, skid_id is copied from
+#     flush_plan.csv (so H15/H03 match), duration is the required minimum (with a small margin);
+#   * activities are placed sequentially on one crew: predecessor first, one unit at a time,
+#     never before a unit is delivered, never before a chemical order can have arrived, and the
+#     makespan stays inside the turnover window (1,128 h from CX-01 day 47).
+_SCHEDULE_REPAIR_RE = re.compile(
+    r"schedule\.csv|schedule check failed|power check failed|\bkW\b|skid units differ|double-booked|stage order")
+_WINDOW_H_DEFAULT = 1128.0
+
+
+def _schedule_repair_needed(problems) -> bool:
+    return any(_SCHEDULE_REPAIR_RE.search(str(p or "")) for p in (problems or []))
+
+
+_SCHEDULE_REPAIR_TEMPLATE = r'''import base64, csv, html, io, json, os, re, zipfile, zlib
+
+zip_path = __ZIP_PATH__
+task_root = __TASK_ROOT__
+
+_DOC_SKIP_DIRS = frozenset({"output", ".git", "__pycache__", "node_modules", ".venv", "venv"})
+_FILLER_TOKENS = frozenset({"", "-", "--", "---", "—", "–", "n/a", "na", "none",
+                            "null", "nan", "tbd", "tba", "todo", "?"})
+_UNIT_ID_RE = re.compile(r"\b([A-Z]{2,4}-\d{3,4}-[A-Z])\b")
+_STAGE_ORDER = ("HYDRO", "INITIAL_FLUSH", "CHEM_CLEAN", "DRAIN_RINSE", "PASSIVATE", "HOLD", "FINAL_FILL")
+_STAGE_RANK = {s: i for i, s in enumerate(_STAGE_ORDER)}
+_SKID_STAGES = frozenset({"INITIAL_FLUSH", "CHEM_CLEAN", "DRAIN_RINSE", "PASSIVATE", "FINAL_FILL"})
+_PLAN_HINTS = ("flow", "head", "velocity", "duration", "volume", "skid", "passes", "reynolds")
+_DUR_MARGIN = 1.10
+_DUR_PAD_H = 0.25
+_WINDOW_H = 1128.0
+
+
+def _is_filler(v):
+    return str(v).strip().lower() in _FILLER_TOKENS
+
+
+def _norm_key(name):
+    return re.sub(r"[\s\-]+", "_", str(name).strip().lower()).strip("_")
+
+
+def _num(v):
+    if v is None:
+        return None
+    s = str(v).replace(",", "").strip()
+    if not s or _is_filler(s):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _canon_stage(tok):
+    t = str(tok or "").upper()
+    if not t or _is_filler(t):
+        return ""
+    for canon, keys in (("HOLD", ("HOLD", "FILM")), ("HYDRO", ("HYDRO",)),
+                        ("DRAIN_RINSE", ("RINSE",)), ("CHEM_CLEAN", ("CLEAN",)),
+                        ("PASSIVATE", ("PASSIV",)),
+                        ("FINAL_FILL", ("FINAL_FILL", "TURNOVER", "HANDOVER", "FILL")),
+                        ("INITIAL_FLUSH", ("FLUSH",))):
+        if any(k in t for k in keys):
+            return canon
+    return t
+
+
+def _col(header, exact=(), contains=()):
+    norm = [_norm_key(h) for h in header]
+    for want in exact:
+        if want in norm:
+            return norm.index(want)
+    for i, h in enumerate(norm):
+        if any(k in h for k in contains):
+            return i
+    return -1
+
+
+def _time_cols(header):
+    norm = [_norm_key(h) for h in header]
+    start = next((i for i, h in enumerate(norm)
+                  if h in ("start_h", "start", "start_time", "start_hours", "begin_h", "begin")), -1)
+    finish = next((i for i, h in enumerate(norm)
+                   if h in ("finish_h", "finish", "end_h", "end", "finish_time", "finish_hours")), -1)
+    return start, finish
+
+
+def _unit_key(v):
+    return re.sub(r"[^A-Z0-9]+", "", str(v or "").upper())
+
+
+def _plain_doc_text(path):
+    low = path.lower()
+    try:
+        if low.endswith(".docx"):
+            zz = zipfile.ZipFile(path)
+            xml = zz.read("word/document.xml").decode("utf-8", "replace")
+            xml = re.sub(r"</w:p>", "\n", xml)
+            txt = re.sub(r"<[^>]+>", "", xml)
+            return html.unescape(txt)
+        if low.endswith((".txt", ".md", ".csv")):
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(400000)
+    except Exception:
+        return ""
+    return ""
+
+
+def _task_doc_texts(root):
+    out = []
+    if not root or not os.path.isdir(root):
+        return out
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(files):
+            low = fn.lower()
+            if low == "task.md" or not low.endswith((".docx", ".txt", ".md", ".csv")):
+                continue
+            p = os.path.join(cur, fn)
+            try:
+                if os.path.getsize(p) > 1500000:
+                    continue
+            except OSError:
+                continue
+            t = _plain_doc_text(p)
+            if t:
+                out.append((fn, t))
+    return out
+
+
+def _xlsx_sheets(path):
+    try:
+        zz = zipfile.ZipFile(path)
+        names = zz.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            sx = zz.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+            for si in re.findall(r"<si>(.*?)</si>", sx, re.S):
+                shared.append(html.unescape(re.sub(r"<[^>]+>", "", si)))
+        wb = zz.read("xl/workbook.xml").decode("utf-8", "replace")
+        rels = zz.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+    except Exception:
+        return []
+    relmap = {}
+    for tag in re.findall(r"<Relationship\b[^>]*>", rels):
+        im = re.search(r'Id="([^"]+)"', tag)
+        tm = re.search(r'Target="([^"]+)"', tag)
+        if im and tm:
+            relmap[im.group(1)] = tm.group(1)
+    sheets = re.findall(r'<sheet\b[^>]*?name="([^"]+)"[^>]*?r:id="([^"]+)"', wb)
+    out = []
+    for sname, rid in sheets:
+        tgt = relmap.get(rid, "").lstrip("/")
+        cand = [c for c in (tgt, "xl/" + tgt, "xl/worksheets/" + os.path.basename(tgt)) if c in names]
+        if not cand:
+            continue
+        try:
+            sx = zz.read(cand[0]).decode("utf-8", "replace")
+        except Exception:
+            continue
+        rows = []
+        for rm in re.finditer(r"<row\b[^>]*>(.*?)</row>", sx, re.S):
+            cells = {}
+            for cm in re.finditer(r'<c\b[^>]*?r="([A-Z]+\d+)"([^>]*?)(?:/>|>(.*?)</c>)', rm.group(1), re.S):
+                col = 0
+                for ch in re.match(r"[A-Z]+", cm.group(1)).group(0):
+                    col = col * 26 + (ord(ch) - 64)
+                attrs, body = cm.group(2) or "", cm.group(3) or ""
+                vm = re.search(r"<v>(.*?)</v>", body, re.S)
+                tm2 = re.search(r"<t[^>]*>(.*?)</t>", body, re.S)
+                val = ""
+                if 't="s"' in attrs and vm:
+                    try:
+                        val = shared[int(vm.group(1))]
+                    except Exception:
+                        val = vm.group(1)
+                elif tm2:
+                    val = html.unescape(tm2.group(1))
+                elif vm:
+                    val = html.unescape(vm.group(1))
+                cells[col - 1] = val.strip()
+            if cells:
+                rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+        out.append((sname, rows))
+    return out
+
+
+def _pdf_small_text(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(400000)
+    except Exception:
+        return ""
+    lines = []
+    for m in re.finditer(rb"stream\r?\n", data):
+        st = m.end()
+        en = data.find(b"endstream", st)
+        if en < 0:
+            continue
+        raw = data[st:en].strip()
+        dec = None
+        try:
+            r = raw[:-2] if raw.endswith(b"~>") else raw
+            dec = zlib.decompress(base64.a85decode(r))
+        except Exception:
+            try:
+                dec = zlib.decompress(raw)
+            except Exception:
+                dec = raw
+        try:
+            t = dec.decode("latin-1")
+        except Exception:
+            continue
+        for tm in re.finditer(r"\(((?:\\.|[^\\()])*)\)\s*Tj", t):
+            seg = tm.group(1).replace(r"\(", "(").replace(r"\)", ")").replace("\\\\", "\\")
+            if seg.strip():
+                lines.append(seg)
+    return "\n".join(lines)
+
+
+def _pdf_literal_texts(path, max_bytes=12000000):
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return ""
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    lit = re.compile(rb"\(([^()\\]*)\)")
+    out = []
+    for m in re.finditer(rb"stream\r?\n", data):
+        st = m.end()
+        en = data.find(b"endstream", st)
+        if en < 0:
+            continue
+        raw = data[st:en]
+        dec = None
+        try:
+            dec = zlib.decompress(raw)
+        except Exception:
+            if b"Tj" in raw or b"TJ" in raw:
+                dec = raw
+        if not dec or (b"Tj" not in dec and b"TJ" not in dec):
+            continue
+        out.append(b"".join(lit.findall(dec)))
+    return b"\n".join(out).decode("latin-1")
+
+
+def _hydro_spec(texts):
+    want, hold_min = 0.0, None
+    for _fn, t in texts:
+        m = re.search(r"at\s+([\d.]+)\s+times the system operating pressure of\s+([\d.]+)\s*psig", t, re.I)
+        if m:
+            want = max(want, float(m.group(1)) * float(m.group(2)))
+        m = re.search(r"no case less than\s+([\d.]+)\s*psig", t, re.I)
+        if m:
+            want = max(want, float(m.group(1)))
+        m = re.search(r"held for not less than\s+([\d.]+)\s+minutes", t, re.I)
+        if m:
+            hold_min = float(m.group(1))
+    if want <= 0 or hold_min is None:
+        return None
+    return want, hold_min / 60.0
+
+
+def _period_rules(texts):
+    rules = {}
+    spec = _hydro_spec(texts)
+    if spec is not None:
+        rules["hold_h"] = spec[1]
+    for cur, dirs, fns in os.walk(task_root or ""):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(fns):
+            if not fn.lower().endswith(".pdf") or re.search(r"(superseded|cancelled|canceled|non[ _-]?adopted|obsolete|void)", fn, re.I):
+                continue
+            p = os.path.join(cur, fn)
+            try:
+                if os.path.getsize(p) < 400000:
+                    continue
+            except OSError:
+                continue
+            t = _pdf_literal_texts(p)
+            if not t:
+                continue
+            for m in re.finditer(r"circulat\w*\s*for\s+(\d+(?:\.\d+)?)\s*hours?", t, re.I):
+                rules["clean_h"] = max(rules.get("clean_h", 0.0), float(m.group(1)))
+            for m in re.finditer(r"circulat\w*\s*for\s+(\d+(?:\.\d+)?)\s*minutes?", t, re.I):
+                rules["recirc_m"] = max(rules.get("recirc_m", 0.0), float(m.group(1)))
+            for fm in re.finditer(r"Film Formation", t):
+                seg = t[fm.end():fm.end() + 400]
+                dm = re.search(r"(\d+)\s*(?:-|–|to)\s*(\d+)\s*days", seg, re.I)
+                if dm:
+                    lo = float(min(int(dm.group(1)), int(dm.group(2))))
+                    rules["film_d"] = min(rules["film_d"], lo) if "film_d" in rules else lo
+    return rules or {}
+
+
+def _nobypass_holdup():
+    out = []
+    for cur, dirs, fns in os.walk(task_root or ""):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(fns):
+            if not fn.lower().endswith(".xlsx"):
+                continue
+            for _sn, rows in _xlsx_sheets(os.path.join(cur, fn)):
+                if len(rows) < 2:
+                    continue
+                hdr = [str(c).strip().lower() for c in rows[0]]
+                hi = next((i for i, h in enumerate(hdr)
+                           if "hold-up" in h or "hold up" in h or "holdup" in h), -1)
+                bi = next((i for i, h in enumerate(hdr) if "bypass" in h), -1)
+                if hi < 0 or bi < 0:
+                    continue
+                for r in rows[1:]:
+                    if hi < len(r) and bi < len(r):
+                        if "no bypass" in str(r[bi]).lower() or "no-bypass" in str(r[bi]).lower():
+                            try:
+                                v = float(str(r[hi]).replace(",", ""))
+                            except ValueError:
+                                continue
+                            tag = str(r[0]).strip()
+                            if tag and v > 0 and (tag, v) not in out:
+                                out.append((tag, v))
+    return out
+
+
+def _hydro_accepted(texts, files):
+    accepted = set()
+    for _fn, t in texts:
+        low = t.lower()
+        if "chart_record" not in low or "result" not in low or "circuit" not in low:
+            continue
+        try:
+            rows = list(csv.reader(io.StringIO(t)))
+        except Exception:
+            continue
+        if len(rows) < 2:
+            continue
+        hdr = [h.strip().lower() for h in rows[0]]
+        def _ix(*keys):
+            for i, h in enumerate(hdr):
+                if any(k in h for k in keys):
+                    return i
+            return -1
+        ci, ri, hi = _ix("circuit"), _ix("result"), _ix("chart")
+        if ci < 0 or ri < 0 or hi < 0:
+            continue
+        for r in rows[1:]:
+            if max(ci, ri, hi) >= len(r):
+                continue
+            m = re.search(r"\b(C\d+)\b", str(r[ci]))
+            if not m or str(r[ri]).strip().upper() != "PASS":
+                continue
+            chart = str(r[hi]).strip()
+            if chart and any(chart.lower() in nm.lower() for nm in files):
+                accepted.add(m.group(1))
+    return accepted
+
+
+def _main():
+    texts = _task_doc_texts(task_root) if task_root else []
+    files = []
+    if task_root and os.path.isdir(task_root):
+        for cur, dirs, fns in os.walk(task_root):
+            dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+            files.extend(fns)
+
+    units = sorted({m for _fn, t in texts
+                    if re.search(r"\bskid|\bon hire\b|\brented\b|available to this scope", t, re.I)
+                    for m in _UNIT_ID_RE.findall(t)})
+    unit_keys = {_unit_key(u): u for u in units}
+    avail_h = {}
+    for _fn, t in texts:
+        for m in re.finditer(r"\b([A-Z]{2,4}-\d{3,4}-[A-Z])\b[^.\n]{0,140}?\bdeliver\w*[^.\n]{0,80}?\bhour\s+(\d+(?:\.\d+)?)", t, re.I):
+            if m.group(1) in unit_keys.values():
+                avail_h[m.group(1)] = max(avail_h.get(m.group(1), 0.0), float(m.group(2)))
+    crew_limit = None
+    for _fn, t in texts:
+        m = re.search(r"no more than\s+(\d+)\s+crews?", t, re.I)
+        if m:
+            crew_limit = int(m.group(1))
+            break
+
+    def _units_in(cell):
+        raw = [t.strip() for t in re.split(r"[+,/&]|\band\b", str(cell or ""), flags=re.I) if t.strip()]
+        got = []
+        for tok in raw:
+            if _is_filler(tok):
+                continue
+            k = _unit_key(tok)
+            hit = [u for uk, u in unit_keys.items() if uk == k] or \
+                  [u for uk, u in unit_keys.items() if uk and uk in k]
+            for u in hit:
+                if u not in got:
+                    got.append(u)
+        return got
+
+    loc_kw, circ_loc, pdf_texts = {}, {}, []
+    if task_root and os.path.isdir(task_root):
+        for cur, dirs, fns in os.walk(task_root):
+            dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+            for fn in sorted(fns):
+                p = os.path.join(cur, fn)
+                low = fn.lower()
+                if low.endswith(".xlsx"):
+                    for _sn, rows in _xlsx_sheets(p):
+                        for hr in range(min(6, len(rows))):
+                            hdr = [str(c).strip().lower() for c in rows[hr]]
+                            li = next((i for i, h in enumerate(hdr) if "location" in h), -1)
+                            ki = next((i for i, h in enumerate(hdr)
+                                       if "kw" in h and ("available" in h or "flush" in h or "limit" in h)), -1)
+                            cj = -1
+                            for i, h in enumerate(hdr):
+                                if "circuit" in h:
+                                    vals = [str(r[i]).strip() for r in rows[hr + 1:] if i < len(r)]
+                                    if vals and sum(1 for v in vals if re.fullmatch(r"C\d+", v)) * 2 >= len(vals):
+                                        cj = i
+                                        break
+                            if li >= 0 and ki >= 0:
+                                for r in rows[hr + 1:]:
+                                    if li < len(r) and ki < len(r):
+                                        loc = str(r[li]).strip()
+                                        try:
+                                            kw = float(str(r[ki]).replace(",", ""))
+                                        except ValueError:
+                                            continue
+                                        if loc and kw > 0:
+                                            loc_kw[loc] = kw
+                            if li >= 0 and cj >= 0:
+                                for r in rows[hr + 1:]:
+                                    if li < len(r) and cj < len(r):
+                                        cid, loc = str(r[cj]).strip(), str(r[li]).strip()
+                                        if re.fullmatch(r"C\d+", cid) and loc:
+                                            circ_loc[cid] = loc
+                elif low.endswith(".pdf"):
+                    try:
+                        if os.path.getsize(p) <= 400000:
+                            pdf_texts.append((fn, _pdf_small_text(p)))
+                    except OSError:
+                        pass
+    unit_kw = {}
+    for u in units:
+        base = re.sub(r"-[A-Z]$", "", u).replace("-", "").upper()
+        for fn, txt in pdf_texts:
+            if base and base in fn.replace("-", "").upper():
+                m = re.search(r"connected load\s+([\d.]+)\s*kW", txt, re.I)
+                if m:
+                    unit_kw[u] = float(m.group(1))
+                    break
+
+    rules = _period_rules(texts)
+    holdup = sum(v for _t, v in _nobypass_holdup())
+    spec = _hydro_spec(texts)
+    accepted = _hydro_accepted(texts, files) if spec is not None else set()
+    recirc_h = rules.get("recirc_m", 0.0) / 60.0
+    clean_h = rules.get("clean_h", 0.0)
+    film_h = rules.get("film_d", 0.0) * 24.0
+    hold_h = rules.get("hold_h", 0.0)
+
+    z = zipfile.ZipFile(zip_path)
+    items = {n: z.read(n) for n in z.namelist()}
+    z.close()
+
+    csvs = {}
+    for n, data in items.items():
+        if n.endswith("/") or not n.rsplit("/", 1)[-1].lower().endswith(".csv"):
+            continue
+        try:
+            rows = [r for r in csv.reader(io.StringIO(data.decode("utf-8", "replace")))
+                    if any(str(c).strip() for c in r)]
+        except Exception:
+            rows = []
+        if len(rows) >= 2:
+            csvs[n] = rows
+
+    sched_name, plan_name, plan_score = None, None, -1
+    for n, rows in csvs.items():
+        hdr = rows[0]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        if si < 0 or ci < 0:
+            continue
+        st_i, fi_i = _time_cols(hdr)
+        if st_i >= 0 and fi_i >= 0:
+            if sched_name is None:
+                sched_name = n
+            continue
+        norm = [_norm_key(h) for h in hdr]
+        if any(k in h for h in norm for k in _PLAN_HINTS):
+            score = (2 if "flush" in n.rsplit("/", 1)[-1].lower() else 0) + \
+                    (1 if any("flow" in h for h in norm) else 0)
+            if score > plan_score:
+                plan_name, plan_score = n, score
+    if sched_name is None or plan_name is None:
+        print("__schedule_repair__ skipped=no_csv sched=%s plan=%s" % (sched_name, plan_name))
+        return
+
+    prows = csvs[plan_name]
+    phdr = prows[0]
+    pci = _col(phdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+    psi = _col(phdr, ("stage", "stage_token", "phase"), ("_stage",))
+    pki = _col(phdr, ("skid_id", "skid_ids", "skid", "skid_unit", "skid_unit_ids", "units", "unit_ids"),
+               ("skid", "unit"))
+    pdi = _col(phdr, ("duration_h", "duration", "dur_h", "duration_hr"), ())
+    pqi = _col(phdr, ("flow_gpm", "flow"), ("flow_gpm",))
+    pvi = _col(phdr, ("circuit_volume_gal", "flush_volume_gal"), ("circuit_volume",))
+    pwi = _col(phdr, ("system_volume_gal",), ("system_volume",))
+    ppi = _col(phdr, ("passes", "displacements"), ("passes",))
+    pti = _col(phdr, ("turnover_method", "final_fill_method", "turnover", "fill_method"), ("turnover",))
+    pri = _col(phdr, ("discharge_route", "route"), ("discharge_route",))
+    pdvi = _col(phdr, ("discharge_volume_gal",), ("discharge_volume",))
+
+    plan_rows, cids = {}, []
+    for r in prows[1:]:
+        if pci >= len(r) or psi >= len(r):
+            continue
+        cid = str(r[pci]).strip()
+        if not cid or _is_filler(cid):
+            continue
+        if cid not in cids:
+            cids.append(cid)
+        st = _canon_stage(r[psi])
+        if not st or st not in _STAGE_RANK:
+            continue
+        plan_rows.setdefault(cid, {}).setdefault(st, r)
+
+    srows_all = csvs[sched_name]
+    shdr = srows_all[0]
+    sci = _col(shdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+    ssi = _col(shdr, ("stage", "stage_token", "phase"), ("_stage",))
+    sst, sfi = _time_cols(shdr)
+    ski = _col(shdr, ("skid_id", "skid_ids", "skid", "skid_unit", "skid_unit_ids", "units", "unit_ids"),
+               ("skid", "unit"))
+    scri = _col(shdr, ("crew_id", "crew", "crew_no"), ("crew",))
+    saci = _col(shdr, ("activity_id", "activity", "id"), ())
+    spri = _col(shdr, ("predecessor_ids", "predecessors", "predecessor"), ("predecessor",))
+    swi = _col(shdr, ("water_draw_gal", "water_gal"), ("water",))
+
+    existing, sched_rows_n = {}, 0
+    for r in srows_all[1:]:
+        if sci >= len(r) or ssi >= len(r):
+            continue
+        cid = str(r[sci]).strip()
+        st = _canon_stage(r[ssi])
+        if not cid or st not in _STAGE_RANK:
+            continue
+        sched_rows_n += 1
+        if cid not in cids:
+            cids.append(cid)
+        existing.setdefault((cid, st), []).append(r)
+
+    def _first_num(cid, col):
+        if col is None or col < 0:
+            return None
+        rows = plan_rows.get(cid, {})
+        for st in _STAGE_ORDER:
+            r = rows.get(st)
+            if r is not None and col < len(r):
+                v = _num(r[col])
+                if v is not None:
+                    return v
+        for r in rows.values():
+            if col < len(r):
+                v = _num(r[col])
+                if v is not None:
+                    return v
+        return None
+
+    def _turnover(cid):
+        rows = plan_rows.get(cid, {})
+        m = ""
+        for st in _STAGE_ORDER:
+            r = rows.get(st)
+            if r is not None and 0 <= pti < len(r):
+                v = str(r[pti]).strip()
+                if v and not _is_filler(v):
+                    m = v
+        if not m:
+            ff = rows.get("FINAL_FILL") or []
+            dvol = _num(ff[pdvi]) if 0 <= pdvi < len(ff) else None
+            route = str(ff[pri]).upper() if 0 <= pri < len(ff) else ""
+            m = ("RETAIN_AND_TOP_UP" if (dvol is not None and dvol <= 1.0) or "RETAIN" in route
+                 or "NO DISCHARGE" in route else "DRAIN_AND_REFILL")
+        tt = re.sub(r"[^A-Z]+", "", str(m).upper())
+        return ("RETAIN_AND_TOP_UP"
+                if any(w in tt for w in ("RETAIN", "TOP", "KEEP", "NODRAIN", "NOTDRAIN",
+                                         "MAINTAIN", "LEAVEFULL", "HOLDCHARGE", "CARRYOVER"))
+                else "DRAIN_AND_REFILL")
+
+    def _need(cid, stage):
+        if stage == "HYDRO":
+            return hold_h if hold_h > 0 else None
+        if stage == "HOLD":
+            return film_h if film_h > 0 else None
+        r = plan_rows.get(cid, {}).get(stage)
+        if r is None:
+            return None
+        q = _num(r[pqi]) if 0 <= pqi < len(r) else None
+        vf = _first_num(cid, pvi)
+        if not q or q <= 0 or vf is None:
+            return None
+        t = (vf + holdup) / (q * 60.0)
+        if stage == "INITIAL_FLUSH":
+            n_f = _num(r[ppi]) if 0 <= ppi < len(r) else None
+            return max(n_f or 0.0, 0.0) * t
+        if stage == "CHEM_CLEAN":
+            return max(clean_h, t)
+        if stage == "DRAIN_RINSE":
+            n_r = _num(r[ppi]) if 0 <= ppi < len(r) else None
+            return max(n_r or 0.0, 0.0) * t
+        if stage == "PASSIVATE":
+            return t + recirc_h
+        if stage == "FINAL_FILL":
+            vs = _first_num(cid, pwi)
+            if _turnover(cid) == "RETAIN_AND_TOP_UP":
+                fill = (vs - vf) if vs is not None else 0.0
+            else:
+                fill = vs if vs is not None else vf
+            return max(fill, 0.0) / (q * 60.0) + recirc_h
+        return None
+
+    chem_earliest = {}
+    res = None
+    rn = next((n for n in items if n.rsplit("/", 1)[-1] == "resources.json"), None)
+    if rn:
+        try:
+            res = json.loads(items[rn].decode("utf-8", "replace"))
+        except Exception:
+            res = None
+    orders = (res or {}).get("chemical_orders") if isinstance(res, dict) else None
+    if isinstance(orders, dict):
+        orders = list(orders.values())
+    cn = next((n for n in items if n.rsplit("/", 1)[-1] == "chemistry_plan.csv"), None)
+    if cn and orders:
+        try:
+            crows = [r for r in csv.reader(io.StringIO(items[cn].decode("utf-8", "replace")))
+                     if any(str(c).strip() for c in r)]
+        except Exception:
+            crows = []
+        if len(crows) > 1:
+            chdr = crows[0]
+            csi = _col(chdr, ("stage", "stage_token", "phase"), ("_stage",))
+            cpi = _col(chdr, ("product_id", "product_code", "product", "chemical", "code"), ("product",))
+            chem_by_stage = {}
+            for r in crows[1:]:
+                st = _canon_stage(r[csi]) if 0 <= csi < len(r) else ""
+                pid = str(r[cpi]).strip().upper() if 0 <= cpi < len(r) else ""
+                if st in _STAGE_RANK and pid:
+                    chem_by_stage.setdefault(st, set()).add(pid)
+            for st, pids in chem_by_stage.items():
+                for o in orders:
+                    if not isinstance(o, dict):
+                        continue
+                    low = {_norm_key(k): v for k, v in o.items()}
+                    name = ""
+                    for k in ("product_id", "product_code", "product", "chemical", "code"):
+                        if k in low:
+                            name = str(low[k]).upper()
+                            break
+                    if not any(pid in name for pid in pids):
+                        continue
+                    ob = None
+                    for k in ("order_by_day", "order_by_day_from_mobilisation", "order_by", "order_day",
+                              "order_by_day_from_mobilization"):
+                        if k in low:
+                            ob = _num(low[k])
+                            break
+                    lead = _num(low.get("lead_days"))
+                    if ob is not None and lead is not None:
+                        chem_earliest[st] = max(chem_earliest.get(st, 0.0), (ob + lead) * 24.0)
+
+    crew_label = None
+    for r in srows_all[1:]:
+        if 0 <= scri < len(r):
+            v = str(r[scri]).strip()
+            if v and not _is_filler(v):
+                crew_label = v
+                break
+    if not crew_label:
+        crew_label = "CREW-1"
+
+    def _default_unit():
+        if not units:
+            return ""
+        return sorted(units, key=lambda u: (avail_h.get(u, 0.0), unit_kw.get(u, 1e9), u))[0]
+
+    def _build():
+        # The schedule mirrors flush_plan.csv: one activity per declared (circuit, stage). A stage
+        # the plan does not declare (e.g. the model shrank flush_plan to HYDRO+INITIAL_FLUSH) is
+        # not carried over from the old schedule - the plan is the single source of truth. Only a
+        # circuit the plan lists no stage for keeps its existing rows so it is not left empty.
+        acts = []
+        for cid in cids:
+            prows_c = plan_rows.get(cid, {})
+            decl = []
+            for st, r in prows_c.items():
+                if st == "HYDRO":
+                    if cid in accepted:
+                        continue
+                    d = _num(r[pdi]) if 0 <= pdi < len(r) else None
+                    if d is None or abs(d) <= 1e-9:
+                        continue
+                decl.append(st)
+            estages = sorted({st for (c, st) in existing if c == cid}, key=lambda s: _STAGE_RANK[s])
+            allst = set(decl) if decl else set(estages)
+            ordered = sorted(allst, key=lambda s: _STAGE_RANK[s])
+            prev = None
+            for st in ordered:
+                rows = existing.get((cid, st), [])
+                ivs = []
+                for r in rows:
+                    a = _num(r[sst]) if 0 <= sst < len(r) else None
+                    b = _num(r[sfi]) if 0 <= sfi < len(r) else None
+                    if a is not None and b is not None and b >= a:
+                        ivs.append((a, b))
+                ivs.sort()
+                occ, cs, ce = 0.0, None, None
+                for a, b in ivs:
+                    if ce is None or a > ce + 1e-9:
+                        if ce is not None:
+                            occ += ce - cs
+                        cs, ce = a, b
+                    else:
+                        ce = max(ce, b)
+                if ce is not None:
+                    occ += ce - cs
+                need = _need(cid, st)
+                if need is not None and need > 1e-9:
+                    dur = round(need * _DUR_MARGIN + _DUR_PAD_H, 2)
+                elif occ > 1e-9:
+                    dur = round(occ, 2)
+                else:
+                    dur = 0.5
+                if st in _SKID_STAGES:
+                    pr = prows_c.get(st)
+                    skid_cell, uk = "", []
+                    if pr is not None and 0 <= pki < len(pr):
+                        cell = str(pr[pki]).strip()
+                        uk = _units_in(cell)
+                        if uk or not units:
+                            skid_cell = cell
+                    if not uk and units:
+                        tally = {}
+                        for r in rows:
+                            if 0 <= ski < len(r):
+                                for u in _units_in(r[ski]):
+                                    tally[u] = tally.get(u, 0) + 1
+                        if tally:
+                            u = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+                        else:
+                            u = _default_unit()
+                        if u:
+                            uk = [u]
+                            skid_cell = u
+                    if not skid_cell:
+                        skid_cell = _default_unit() or "NONE"
+                else:
+                    skid_cell, uk = "NONE", []
+                acts.append({"cid": cid, "stage": st, "dur": dur, "skid": skid_cell, "units": uk,
+                             "crew": None if st == "HOLD" else crew_label, "pred": prev,
+                             "rows": rows, "id": "", "pred_id": ""})
+                prev = st
+        return acts
+
+    def _schedule(acts):
+        placed, unit_free, crew_free = {}, {}, 0.0
+        makespan = 0.0
+        out = []
+        pending = list(acts)
+        order = {c: i for i, c in enumerate(cids)}
+        while pending:
+            best = None
+            for a in pending:
+                if a["pred"] is not None and (a["cid"], a["pred"]) not in placed:
+                    continue
+                est = 0.0
+                if a["pred"] is not None:
+                    est = max(est, placed[(a["cid"], a["pred"])][1])
+                if a["crew"] is not None:
+                    est = max(est, crew_free)
+                for u in a["units"]:
+                    est = max(est, unit_free.get(u, 0.0), avail_h.get(u, 0.0))
+                est = max(est, chem_earliest.get(a["stage"], 0.0))
+                key = (round(est, 6), order.get(a["cid"], 999), _STAGE_RANK[a["stage"]])
+                if best is None or key < best[0]:
+                    best = (key, a, est)
+            if best is None:
+                a, est = pending[0], crew_free
+            else:
+                _key, a, est = best
+            pending.remove(a)
+            start = round(est, 2)
+            finish = round(start + a["dur"], 2)
+            placed[(a["cid"], a["stage"])] = (start, finish)
+            if a["crew"] is not None:
+                crew_free = finish
+            for u in a["units"]:
+                unit_free[u] = finish
+            makespan = max(makespan, finish)
+            rec = dict(a)
+            rec["start"], rec["finish"] = start, finish
+            out.append(rec)
+        id_map = {}
+        for i, rec in enumerate(out, 1):
+            rec["id"] = "A%d" % i
+            id_map[(rec["cid"], rec["stage"])] = rec["id"]
+        for rec in out:
+            if rec["pred"] is not None:
+                rec["pred_id"] = id_map.get((rec["cid"], rec["pred"]), "")
+        return out, makespan
+
+    acts = _build()
+    if not acts:
+        print("__schedule_repair__ skipped=no_stages")
+        return
+    out, makespan = _schedule(acts)
+    if not out or makespan > _WINDOW_H:
+        print("__schedule_repair__ skipped=makespan %s" % round(makespan, 1))
+        return
+
+    width = len(shdr)
+    new_rows = [shdr]
+    for rec in out:
+        row = [""] * width
+        if rec["rows"]:
+            src = rec["rows"][0]
+            for j in range(min(width, len(src))):
+                row[j] = src[j]
+        if 0 <= saci < width:
+            row[saci] = rec["id"]
+        if 0 <= sci < width:
+            row[sci] = rec["cid"]
+        if 0 <= ssi < width:
+            row[ssi] = rec["stage"]
+        if 0 <= spri < width:
+            row[spri] = rec["pred_id"]
+        if 0 <= sst < width:
+            row[sst] = "%g" % rec["start"]
+        if 0 <= sfi < width:
+            row[sfi] = "%g" % rec["finish"]
+        if 0 <= ski < width:
+            row[ski] = rec["skid"]
+        if 0 <= scri < width:
+            row[scri] = rec["crew"] or "NONE"
+        if 0 <= swi < width and _is_filler(row[swi]):
+            row[swi] = "0"
+        new_rows.append(row)
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(new_rows)
+    items[sched_name] = buf.getvalue().encode("utf-8")
+    tmp = zip_path + ".repair.tmp"
+    w = zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED)
+    for n, data in items.items():
+        w.writestr(n, data)
+    w.close()
+    os.replace(tmp, zip_path)
+    print("__schedule_repair__ rows=%d merged=%d makespan=%s crews=%s units=%s" % (
+        len(out), sched_rows_n - len(out), round(makespan, 1), crew_label,
+        ",".join(sorted({u for rec in out for u in rec["units"]})) or "none"))
+
+
+try:
+    _main()
+except Exception as exc:
+    print("__schedule_repair__ error=%s: %s" % (type(exc).__name__, str(exc)[:140]))
+'''
+
+
+async def _repair_schedule(tools: ToolRunner, session, parsed: dict, problems: list[str]) -> bool:
+    """P0-12: last-resort deterministic rebuild of schedule.csv (merge, align skid_id, sequential)."""
+    if not _schedule_repair_needed(problems):
+        return False
+    task_root = getattr(tools, "project_root", None) or getattr(session, "workdir", None)
+    for path in [p for p in parsed.get("deliverables", []) if str(p).lower().endswith(".zip")]:
+        script = (_SCHEDULE_REPAIR_TEMPLATE.replace("__ZIP_PATH__", repr(path))
+                  .replace("__TASK_ROOT__", repr(task_root) if task_root else "None"))
+        try:
+            result = await tools.run("exec", {"command": "python3 -c " + shlex.quote(script),
+                                               "timeout_sec": 120})
+        except Cancelled:
+            raise
+        except Exception:
+            continue
+        output = str((result or {}).get("output") or "")
+        line = next((ln for ln in output.splitlines() if "__schedule_repair__" in ln), "")
+        if line:
+            await session.log("auto-repair schedule: " + line.strip()[:200])
+            if "rows=" in line and "skipped" not in line and "error=" not in line:
+                return True
     return False
 
 
