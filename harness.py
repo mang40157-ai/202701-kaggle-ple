@@ -3379,6 +3379,31 @@ def _main():
             continue
         plan_rows.setdefault(cid, {}).setdefault(st, r)
 
+    # Other plan-like tables (e.g. chemistry_plan.csv: circuit x stage x product) also demand a
+    # schedule activity for every stage they list, so keep those stages too.
+    other_stages = {}
+    for n, rows in csvs.items():
+        if n == plan_name:
+            continue
+        hdr = rows[0]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        if si < 0 or ci < 0:
+            continue
+        st_i, fi_i = _time_cols(hdr)
+        if st_i >= 0 and fi_i >= 0:
+            continue
+        for r in rows[1:]:
+            if ci >= len(r) or si >= len(r):
+                continue
+            cid = str(r[ci]).strip()
+            st = _canon_stage(r[si])
+            if not cid or _is_filler(cid) or st not in _STAGE_RANK:
+                continue
+            if cid not in cids:
+                cids.append(cid)
+            other_stages.setdefault(cid, set()).add(st)
+
     srows_all = csvs[sched_name]
     shdr = srows_all[0]
     sci = _col(shdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
@@ -3557,7 +3582,7 @@ def _main():
                         continue
                 decl.append(st)
             estages = sorted({st for (c, st) in existing if c == cid}, key=lambda s: _STAGE_RANK[s])
-            allst = set(decl) if decl else set(estages)
+            allst = set(decl) | set(estages) | set(other_stages.get(cid, ()))
             ordered = sorted(allst, key=lambda s: _STAGE_RANK[s])
             prev = None
             for st in ordered:
@@ -3584,8 +3609,10 @@ def _main():
                     dur = round(need * _DUR_MARGIN + _DUR_PAD_H, 2)
                 elif occ > 1e-9:
                     dur = round(occ, 2)
+                elif st == "CHEM_CLEAN" and clean_h > 0:
+                    dur = round(clean_h * _DUR_MARGIN + _DUR_PAD_H, 2)
                 else:
-                    dur = 0.5
+                    dur = 1.0
                 if st in _SKID_STAGES:
                     pr = prows_c.get(st)
                     skid_cell, uk = "", []
