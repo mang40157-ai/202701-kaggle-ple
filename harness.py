@@ -1922,6 +1922,11 @@ def _duration_checks(tables, task_root):
     clean_h = rules.get("clean_h", 0.0)
     film_h = rules.get("film_d", 0.0) * 24.0
     hold_h = rules.get("hold_h", 0.0)
+    # P0-10c: 23 25 16 cl.3.6 defines V_f as the pipework PLUS the hold-up of components that are
+    # NOT bypassed. A pipeline-only circuit_volume_gal (P0-10b smoke: 28,974.74 on C1 against a true
+    # 32,983 gal) under-sizes the span: the gate asked 9.66 h, the model set 10.00 h, the grader
+    # still needed 10.99 h. Add the M-602 no-bypass hold-up back to the declared volume.
+    holdup = sum(v for _t, v in _nobypass_holdup(task_root))
     short, detail = {}, []
     for cid in sorted(plan_rows):
         Vf, Vs = vf.get(cid), vs.get(cid)
@@ -1941,7 +1946,7 @@ def _duration_checks(tables, task_root):
             elif stage == "HOLD":
                 need = film_h if film_h > 0 else None
             elif q and q > 0 and Vf is not None:
-                t = Vf / (q * 60.0)
+                t = (Vf + holdup) / (q * 60.0)
                 if stage == "INITIAL_FLUSH":
                     need = n_f * t
                 elif stage == "CHEM_CLEAN":
@@ -1966,7 +1971,8 @@ def _duration_checks(tables, task_root):
         if per:
             detail.append(cid + ": " + ", ".join(per))
     try:
-        res["duration_extract"] = {"rules": rules, "short": sum(len(v) for v in short.values())}
+        res["duration_extract"] = {"rules": rules, "holdup_gal": holdup,
+                                 "short": sum(len(v) for v in short.values())}
     except Exception:
         pass
     if short.get("HYDRO"):
@@ -1986,8 +1992,8 @@ def _duration_checks(tables, task_root):
                         "may hold at the same time" % (ex[2], ex[1], ", ".join(x[0] for x in short["HOLD"][:8])))
     if detail:
         nb = _nobypass_holdup(task_root)
-        extra = (" — V_f=pipework+no-bypass hold-up (M-602: "
-                 + ", ".join("%s %s" % (t, format(int(v), ",")) for t, v in nb[:3]) + " gal)") if nb else ""
+        extra = (" — need uses V_f = declared + no-bypass hold-up (M-602: "
+                 + ", ".join("%s %s" % (t, format(int(v), ",")) for t, v in nb[:3]) + " gal; 23 25 16 3.6)") if nb else ""
         dtext = "; ".join(detail[:1]) + ((" (+%d more circuits)" % (len(detail) - 1)) if len(detail) > 1 else "")
         problems.append(pname + ": extend stage spans to the occupied hours the flow needs "
                         "(n x V_f/(q x 60) + periods, 23 25 16 3.10(b)): " + dtext + extra)

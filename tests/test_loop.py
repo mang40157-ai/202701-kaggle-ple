@@ -1757,6 +1757,17 @@ class P10DurationGateTest(unittest.TestCase):
         self.assertLessEqual(len(res["invalid"]), 8)
         self.assertGreaterEqual(res["invalid_total"], len(res["invalid"]))
 
+    def test_no_bypass_hold_up_is_added_to_the_declared_flush_volume(self):
+        # P0-10c: V_f = pipework + hold-up of components NOT bypassed (23 25 16 3.6): 30,000 + 2,400
+        # = 32,400 gal at 50 gpm = 10.80 h; a 10.50 h span passes without the hold-up and fails with it.
+        s = self._sched(c1_flush=(0, 10.5), c1_clean=(10.5, 34.5), c2_flush=(34.5, 42.5),
+                        c2_clean=(42.5, 66.5), c2_hold=None)
+        without = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": s})["invalid"])
+        self.assertNotIn("C1: INITIAL_FLUSH", without)
+        withj = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": s},
+                                         m602=True)["invalid"])
+        self.assertIn("INITIAL_FLUSH 10.50<10.80 h", withj)
+
     def test_cancelled_standard_is_not_used_for_the_periods(self):
         # the cancelled 2005 UFC says 48 h / 30-60 days; the current edition's 24 h / 14 days must win
         s = self._sched(c1_flush=(0, 12), c1_clean=(12, 36), c2_flush=(36, 44), c2_clean=(44, 68),
