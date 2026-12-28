@@ -286,7 +286,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
                 elif after_ok and not before_ok:
                     calls_left = max(0, MAX_MODEL_CALLS - model_calls)
                     if calls_left > 0:
-                        messages.append({"role": "user", "content": _zip_passed_prompt(calls_left)})
+                        messages.append({"role": "user", "content": _zip_passed_prompt(
+                            calls_left, _register_info_from_state(after_state))})
                     await session.log(f"zip check at call {model_calls}: ok")
             # 2026-12-22 밤샘 5차: 같은 실패가 두 번 연속 나오면(실측: DXF 경계 추출에 7콜 소진)
             # 같은 경로를 반복하지 말고 다른 입력·방법으로 전환하도록 한 번만 안내한다.
@@ -447,6 +448,15 @@ def _zip_problems(session) -> list[str]:
     return list(_zip_state(session).get("problems") or [])
 
 
+def _register_info_from_state(state: dict) -> dict | None:
+    """Row count and cited document codes of constraint_register.csv from the last zip check."""
+    for payload in (state.get("report") or {}).values():
+        info = (payload or {}).get("register_info")
+        if isinstance(info, dict) and info:
+            return info
+    return None
+
+
 def _required_zip_members(instruction: str, zip_paths: list[str]) -> dict[str, list[str]]:
     """Files the instruction names (in backticks, bare file names) that must sit inside the archive.
 
@@ -478,6 +488,9 @@ res = {"zip": zip_path, "missing": [], "invalid": [], "members": {}}
 _PLACEHOLDER_RE = re.compile(r"(placeholder|lorem ipsum|dummy|your content here|example data)")
 _WORD_RE = re.compile(r"\b(tbd|tba|todo)\b")
 _BARE_DUMMY_RE = re.compile(r"(header|col|column|field|val|value|row|data|example|item|entry)[ _-]?\d+")
+# P0-7: bracketed template placeholders such as [Circuit ID] or [Governing Constraint]; a markdown
+# link [text](url) is not a match (the negative lookahead on '(' skips it).
+_BRACKET_PLACEHOLDER_RE = re.compile(r"\[[A-Za-z][A-Za-z0-9 _/.-]{1,40}\](?!\()")
 
 def _placeholder_hit(val):
     v = str(val).strip().lower()
@@ -588,6 +601,10 @@ def _text_problem(name, low, txt):
             return name + ": too short to be a real document (" + str(len(body)) + " chars, " + str(len(lines)) + " line(s))"
         if _PLACEHOLDER_RE.search(body.lower()) or _WORD_RE.search(body.lower()):
             return name + ": placeholder text in document"
+        brackets = _BRACKET_PLACEHOLDER_RE.findall(body)
+        if brackets:
+            return (name + ": unfilled template placeholder(s) in document: " + ", ".join(brackets[:6])
+                    + " — replace every bracketed placeholder with the actual value")
         return None
     if low.endswith((".yaml", ".yml")):
         lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("#")]
@@ -734,9 +751,47 @@ def _match_document(citation, docs):
             best, best_score = fn, score
     return best
 
+def _doc_code(fn):
+    """Short code at the start of a document filename (e.g. 23_25_16_... -> '23 25 16')."""
+    stem = os.path.splitext(fn)[0]
+    toks = [t for t in re.split(r"[_\s]+", stem) if t]
+    keep = []
+    for i, t in enumerate(toks):
+        nxt_numeric = i + 1 < len(toks) and bool(re.search(r"\d", toks[i + 1]))
+        if re.search(r"\d", t) or (t.isupper() and len(t) <= 4 and (not keep or nxt_numeric)):
+            keep.append(t)
+        else:
+            break
+    return " ".join(keep) if keep else stem
+
+def _current_doc_codes(docs):
+    codes = []
+    for d in sorted(docs):
+        if _SUPERSEDED_RE.search(d):
+            continue
+        code = _doc_code(d)
+        if code and code not in codes:
+            codes.append(code)
+    return codes
+
+# P0-7: the register is scored on recall (a hard requirement missing from it makes every family it
+# governs count as not passed), so every register problem message names the real documents and the
+# row format instead of only saying that the row count is low.
+_REGISTER_HELP = (
+    "list every requirement you applied — one row per limit, dose, pH band, hold/circulation time, "
+    "rinse endpoint, discharge cap, daily water allocation, equipment protection, test pressure and "
+    "milestone. Columns: document (the real document code from its filename, e.g. 23 25 16 or SW-01 — "
+    "never a generic word like SPEC), clause (section/table number as printed, e.g. 5.3.7, Table 6-1, "
+    "cl. 3.10 a), requirement, value (the number you used), items_bound. The register is scored on "
+    "recall: a hard requirement missing from it makes every family it governs count as not passed. "
+    "Cite only current documents that govern your scope (never a superseded, cancelled, out-of-scope "
+    "or non-adopted document)."
+)
+
 def _register_check(tables):
     problems = []
     docs = _documents(task_root)
+    codes = _current_doc_codes(docs)
     for name, rows in tables.items():
         if not rows:
             continue
@@ -751,15 +806,15 @@ def _register_check(tables):
         data = [r for r in rows[1:] if any(str(c).strip() for c in r)]
         if len(data) < 3:
             problems.append(
-                name + ": only " + str(len(data)) + " requirement row(s) — list every requirement you "
-                "applied (one row per document clause or table value you used: document, clause, "
-                "requirement, value, items_bound)")
+                name + ": only " + str(len(data)) + " requirement row(s) — " + _REGISTER_HELP
+                + " Current document codes: " + ", ".join(codes))
         unmatched, superseded = [], []
         for idx, r in enumerate(data, 2):
             doc = str(r[di]).strip() if di < len(r) else ""
             clause = str(r[cl]).strip() if cl < len(r) else ""
             if _is_filler(doc) or _is_filler(clause):
-                problems.append(name + ": row " + str(idx) + " has no document/clause citation")
+                problems.append(name + ": row " + str(idx) + " has no document/clause citation — "
+                                + _REGISTER_HELP)
                 continue
             if not docs:
                 continue
@@ -769,16 +824,43 @@ def _register_check(tables):
             elif _SUPERSEDED_RE.search(match):
                 superseded.append(str(idx) + ":" + doc[:40] + " -> " + match[:60])
         if unmatched:
-            current_docs = [d for d in sorted(docs) if not _SUPERSEDED_RE.search(d)] or sorted(docs)
             problems.append(
                 name + ": row(s) " + ", ".join(unmatched[:6]) + " cite a document that matches no task "
-                "document file — cite the real document id and its clause/table number from the provided "
-                "files (e.g. " + ", ".join(current_docs[:3]) + ")")
+                "document file — cite the real document code from the filename instead. Current document "
+                "codes: " + ", ".join(codes) + ". " + _REGISTER_HELP)
         if superseded:
             problems.append(
                 name + ": row(s) " + ", ".join(superseded[:4]) + " cite a superseded/cancelled document — "
                 "cite the current revision instead (a single such row fails the register)")
     return problems
+
+def _register_info(tables):
+    """Row count and current document codes cited by the register (shown in the passed prompt)."""
+    docs = _documents(task_root)
+    for name, rows in tables.items():
+        if not rows:
+            continue
+        header = rows[0]
+        di = _col(header, ("document", "doc", "document_id", "source_doc"), ("document",))
+        if di < 0:
+            continue
+        norm = [_norm_key(h) for h in header]
+        if not any(k in norm for k in ("requirement", "value", "items_bound")):
+            continue
+        data = [r for r in rows[1:] if any(str(c).strip() for c in r)]
+        cited = []
+        for r in data:
+            doc = str(r[di]).strip() if di < len(r) else ""
+            if _is_filler(doc) or not docs:
+                continue
+            match = _match_document(doc, docs)
+            if match is None or _SUPERSEDED_RE.search(match):
+                continue
+            code = _doc_code(match)
+            if code not in cited:
+                cited.append(code)
+        return {"rows": len(data), "documents": cited}
+    return {}
 
 def _cross_checks(tables):
     problems = []
@@ -894,6 +976,10 @@ def check():
                 except Exception:
                     pass
     res["invalid"].extend(_cross_checks(csv_tables))
+    try:
+        res["register_info"] = _register_info(csv_tables)
+    except Exception:
+        res["register_info"] = {}
 
 try:
     check()
@@ -996,13 +1082,32 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "the items above, one short call at a time: a small `write_file` patch (append=true for added "
           "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
           "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
-          "and let the check run again."
+          "and let the check run again. "
+          "For constraint_register.csv, list EVERY requirement you applied: one row per limit, dose, "
+          "pH band, hold/circulation time, rinse endpoint, discharge cap, daily water allocation, "
+          "equipment protection, test pressure and milestone — document code from the real filename "
+          "(e.g. 23 25 16, SW-01; never SPEC), clause/section/table number (e.g. 5.3.7, Table 6-1, "
+          "cl. 3.10 a), requirement, value used, items_bound. A hard requirement missing from the "
+          "register makes every family it governs count as not passed, so a 3-row register scores "
+          "almost nothing even when the rest of the package is right."
     )
 
 
-def _zip_passed_prompt(calls_left: int) -> str:
+def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> str:
     # 2026-12-22 밤샘 4차(페이블 지적): "PASSED"라는 말이 완료로 읽혀 모델이 멈췄다.
     # 형식·행 검사만 통과했다는 점과 아직 내용은 채점 전이라는 점을 분명히 한다.
+    reg = ""
+    if isinstance(register_info, dict):
+        rows = register_info.get("rows")
+        docs = register_info.get("documents") or []
+        if isinstance(rows, int) and rows < 10:
+            reg = (f" Your constraint_register.csv has only {rows} row(s) citing {len(docs)} document(s) "
+                   f"({', '.join(docs[:5]) or 'none'}). The register is scored on recall: a hard requirement "
+                   "missing from it makes every family it governs count as not passed. Add one row for "
+                   "every requirement you applied — limits, doses, pH bands, hold/circulation times, rinse "
+                   "endpoint, discharge cap, daily water allocation, protection, test pressure and milestone "
+                   "— with the real document code from its filename, clause/section/table number, "
+                   "requirement, value used and items_bound.")
     return (
         "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the submission "
         "archive, opens, and holds data rows. The grader still checks the engineering values inside "
@@ -1016,7 +1121,7 @@ def _zip_passed_prompt(calls_left: int) -> str:
         "for, not one representative row per sheet — keep the files consistent, rebuild the archive "
         "after each change, and do not stop with placeholder rows or a short summary while calls remain. "
         "Keep every change short (a small write_file patch or a command under ~15 lines) so it is not "
-        "cut off at the output limit."
+        "cut off at the output limit." + reg
     )
 
 
@@ -1107,6 +1212,11 @@ def _gate_tools(schemas: list[dict]) -> list[dict]:
 
 def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
     missing = _missing_deliverables(parsed, session)
+    reg_hint = (
+        " For constraint_register.csv, record every requirement you apply as you read the documents: real "
+        "document code from the filename, clause/section/table number, requirement, value used, items_bound "
+        "— a hard requirement missing from the register makes every family it governs count as not passed."
+    )
     if not missing:
         problems = _zip_problems(session)
         return (
@@ -1118,7 +1228,7 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
             "path, and rebuild the zip. Do not answer with prose only. First write only the schema the "
             "instructions name for each deliverable (CSV header row, JSON keys, section headings), then "
             "fill in the values you computed; copy rented unit IDs exactly as written in the task documents "
-            "(e.g. `FS-1200-A`, not `FS-1200`)."
+            "(e.g. `FS-1200-A`, not `FS-1200`)." + reg_hint
         )
     return (
         f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and these named "
@@ -1130,7 +1240,7 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
         "read and improve it. Do not answer with prose only. First write only the schema the instructions "
         "name for each deliverable (CSV header row, JSON keys, section headings), then fill in the values "
         "you computed; copy rented unit IDs exactly as written in the task documents (e.g. `FS-1200-A`, "
-        "not `FS-1200`)."
+        "not `FS-1200`)." + reg_hint
     )
 
 

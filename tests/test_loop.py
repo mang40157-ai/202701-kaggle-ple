@@ -717,6 +717,44 @@ class ZipTextGateTest(unittest.TestCase):
         self.assertIn("do NOT rewrite all the files in one large exec heredoc", fix)
         self.assertIn("Fix ONLY the files named", fix)
         self.assertIn("under ~15 lines", fix)
+        # P0-7: register recall 경고 · 문서 코드 예시 · 조항 예시
+        self.assertIn("list EVERY requirement you applied", fix)
+        self.assertIn("23 25 16", fix)
+        self.assertIn("hard requirement missing", fix)
+
+    # P0-7: [Circuit ID] 같은 대괄호 템플릿 자리표시자는 지금까지 md 게이트를 통과했다(P0-6a MOP).
+    def test_bracket_placeholder_in_markdown_is_rejected(self):
+        mop = ("# Method of Procedure\n\n"
+               "The flushing contractor shall flush every circuit in sequence.\n"
+               "- [Circuit ID]: Governing constraint [Governing Constraint], margin [Margin].\n"
+               "- Record the readings and sign the turnover sheet for each circuit.\n")
+        result = self._check({"MOP.md": mop})
+        joined = " | ".join(result["invalid"])
+        self.assertIn("unfilled template placeholder", joined)
+        self.assertIn("[Circuit ID]", joined)
+
+    def test_markdown_link_is_not_a_bracket_placeholder(self):
+        mop = ("# Method of Procedure\n\n"
+               "The flushing contractor shall flush every circuit in sequence per the spec.\n"
+               "See [the basis note](notes/basis.md) for the governing constraint and margin.\n"
+               "Record the readings and sign the turnover sheet for each circuit.\n")
+        self.assertEqual(self._check({"MOP.md": mop})["invalid"], [])
+
+    def test_zip_passed_prompt_adds_register_nudge_when_few_rows(self):
+        import harness
+
+        text = harness._zip_passed_prompt(5, {"rows": 3, "documents": ["SW-01", "23 25 16"]})
+        self.assertIn("only 3 row(s)", text)
+        self.assertIn("hard requirement", text)
+        self.assertIn("SW-01", text)
+        self.assertIn("5 model calls", text)
+        full = harness._zip_passed_prompt(5, {"rows": 15, "documents": ["SW-01"]})
+        self.assertNotIn("constraint_register.csv has only", full)
+        self.assertNotIn("Your constraint_register.csv", harness._zip_passed_prompt(5))
+        self.assertEqual(harness._register_info_from_state(
+            {"report": {"sub.zip": {"register_info": {"rows": 3, "documents": ["SW-01"]}}}}),
+            {"rows": 3, "documents": ["SW-01"]})
+        self.assertIsNone(harness._register_info_from_state({"report": {}}))
 
 
 class ContextCapAndGateTest(unittest.IsolatedAsyncioTestCase):
@@ -908,6 +946,39 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
     def test_register_with_real_document_clauses_passes(self):
         result = self._check({"constraint_register.csv": self.REGISTER})
         self.assertEqual(result["invalid"], [])
+        info = result.get("register_info") or {}
+        self.assertEqual(info.get("rows"), 3)
+        self.assertEqual(info.get("documents"), ["23 25 16", "M-601"])
+
+    # P0-7: register 거절 메시지에 실제 문서 코드 전 목록 · 조항 예시 · recall 경고를 넣는다.
+    def test_register_problem_lists_current_document_codes_and_recall_guidance(self):
+        docs = self.DOCS + ("M-602_PCW_Equipment_Schedule_RevC.xlsx",
+                            "UFC_3-230-13_Industrial_Water_Treatment_2023.pdf",
+                            "SW-01_Construction_Water_Availability_Memo.docx",
+                            "40_CFR_403_General_Pretreatment_Regulations_2024.pdf",
+                            "M-PID-103_Pcw_Cdu_Distribution_RevA_SUPERSEDED.dxf")
+        register = ("id,document,clause,requirement,value,items_bound\n"
+                    "1,SPEC,CL.3.9,Conductivity limit,50,Rinse\n"
+                    "2,SPEC,CL.3.9,pH range,8.5-9.5,Passivation\n")
+        result = self._check({"constraint_register.csv": register}, docs=docs)
+        joined = " | ".join(result["invalid"])
+        for code in ("23 25 16", "M-601", "M-602", "UFC 3-230-13", "SW-01", "40 CFR 403"):
+            self.assertIn(code, joined)
+        self.assertNotIn("M-PID-103", joined)  # superseded file is not offered as a current code
+        self.assertIn("hard requirement missing", joined)
+        self.assertIn("clause", joined)
+        self.assertIn("5.3.7", joined)
+
+    def test_gate_prompt_mentions_register_document_code(self):
+        import harness
+        from ple_agent.parse import parse_input
+
+        instruction = "Write the final report to /app/report.md."
+        parsed = parse_input(instruction)
+        prompt = harness._gate_prompt(parsed, FakeSession(instruction), 8)
+        self.assertIn("constraint_register.csv", prompt)
+        self.assertIn("document code from the filename", prompt)
+        self.assertIn("hard requirement missing", prompt)
 
     async def test_low_context_guard_shrinks_the_cap_and_guides_short_patches(self):
         """P0-5b: the P0-4 smoke cut calls 18-20 because remaining context (2,825 → 2,591) was
