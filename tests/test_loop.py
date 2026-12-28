@@ -960,8 +960,10 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
     def test_plan_stage_missing_from_schedule_is_rejected(self):
         result = self._check({"flush_plan.csv": self.PLAN, "schedule.csv": self.SCHED_HYDRO_ONLY})
         joined = " | ".join(result["invalid"])
-        self.assertIn("schedule.csv: no schedule activity for stage INITIAL_FLUSH", joined)
+        self.assertIn("schedule.csv: missing stage INITIAL_FLUSH rows", joined)
         self.assertIn("C1, C2", joined)
+        self.assertIn("APPEND a schedule.csv row per circuit", joined)
+        self.assertNotIn("drop the stage", joined)
         self.assertNotIn("stage HYDRO", joined)
 
     def test_plan_stages_covered_by_schedule_pass(self):
@@ -1365,9 +1367,27 @@ class P09HydroGateTest(unittest.TestCase):
                  "A4,C2,CHEM_CLEAN,22,32,FS-600-B,CREW-2,0\n"
                  "A5,C2,INITIAL_FLUSH,32,42,FS-600-B,CREW-2,0\n")
         joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
-        self.assertIn("C1 HYDRO is already accepted in the test record", joined)
-        self.assertIn("delete their schedule HYDRO rows", joined)
+        self.assertIn("DELETE schedule.csv HYDRO rows for C1", joined)
+        self.assertIn("do NOT rebuild either CSV", joined)
         self.assertNotIn("C2 have no accepted hydrostatic test", joined)
+
+    def test_accepted_hydro_problem_is_a_short_imperative_delete_command(self):
+        # P0-11: call 20 rebuilt schedule.csv instead of deleting the four named rows. The message
+        # must lead with DELETE <circuit> and stay short enough for a late-context zip prompt.
+        plan = (self.HDR +
+                "C1,HYDRO,NONE,0,,0,NONE,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,10,SEWER,0\n"
+                "C2,HYDRO,NONE,0,,0,NONE,0\n"
+                "C2,INITIAL_FLUSH,FS-600-B,1,50,10,SEWER,0\n")
+        sched = (self.SHDR +
+                 "A1,C1,HYDRO,0,10,NONE,CREW-1,0\n"
+                 "A2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1,0\n")
+        msgs = [m for m in self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"]
+                if "DELETE schedule.csv HYDRO rows" in m]
+        self.assertEqual(len(msgs), 1)
+        self.assertTrue(msgs[0].startswith("DELETE schedule.csv HYDRO rows for C1"))
+        self.assertIn("flush_plan.csv to duration_h=0", msgs[0])
+        self.assertLess(len(msgs[0]), 260)
 
     def test_circuit_without_filed_chart_needs_a_real_test(self):
         plan = (self.HDR +
@@ -1383,7 +1403,7 @@ class P09HydroGateTest(unittest.TestCase):
         self.assertIn("duration >=2 h", joined)
         self.assertIn("test_pressure >=127.5 psig", joined)
         self.assertIn("discharge_route SEWER", joined)
-        self.assertNotIn("C1 HYDRO is already accepted", joined)
+        self.assertNotIn("DELETE schedule.csv HYDRO rows", joined)
 
     def test_valid_test_and_zero_duration_accepted_rows_pass(self):
         plan = (self.HDR +
@@ -1421,7 +1441,7 @@ class P09HydroGateTest(unittest.TestCase):
         joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched},
                                            spec=False)["invalid"])
         self.assertNotIn("hydrostatic test", joined)
-        self.assertNotIn("HYDRO is already accepted", joined)
+        self.assertNotIn("DELETE schedule.csv HYDRO rows", joined)
 
 
 class P09PowerGateTest(unittest.TestCase):
@@ -1776,6 +1796,122 @@ class P10DurationGateTest(unittest.TestCase):
                                            ufc=True)["invalid"])
         self.assertNotIn("48.00 h", joined)
         self.assertNotIn("HOLD span", joined)
+
+
+class P11ContextRegressionTest(unittest.IsolatedAsyncioTestCase):
+    """P0-11: 4th smoke (905a389) lost H12/H18 on C4/C8 and H15 on every circuit because call 20
+    rebuilt schedule.csv from flush_plan (resurrecting the accepted-HYDRO rows fixed at call 18,
+    inventing FS-1200-B and breaking the plan/schedule skid match). The three ensure rounds were
+    each cut off (in 30,549 / 31,147 / 31,745 of 32,768 tokens) so no fix ever landed."""
+
+    @staticmethod
+    def _zipcheck(files: dict) -> dict:
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_stage_coverage_says_append_and_never_drop_the_stage(self):
+        flush = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+                 "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n"
+                 "C1,CHEM_CLEAN,FS-600-A,1,50,30000\n")
+        sched = ("activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,"
+                 "water_draw_gal\n"
+                 "A1,C1,INITIAL_FLUSH,,0,8,FS-600-A,CREW1,0\n")
+        joined = " | ".join(self._zipcheck({"flush_plan.csv": flush, "schedule.csv": sched})["invalid"])
+        self.assertIn("schedule.csv: missing stage CHEM_CLEAN rows for C1", joined)
+        self.assertIn("APPEND a schedule.csv row per circuit", joined)
+        self.assertIn("do NOT rebuild schedule.csv", joined)
+        self.assertNotIn("drop the stage", joined)
+
+    def test_zip_fix_prompt_marks_a_regression_and_forbids_rebuilding_a_csv(self):
+        import harness
+        plain = harness._zip_fix_prompt(["flush_plan.csv: x"], 20)
+        self.assertNotIn("REGRESSION", plain)
+        self.assertIn("NEVER rebuild a whole CSV", plain)
+        reg = harness._zip_fix_prompt(["flush_plan.csv: x"], 20,
+                                      regressed=["DELETE schedule.csv HYDRO rows for C1,C2,C4,C8"])
+        self.assertIn("REGRESSION", reg)
+        self.assertIn("DELETE schedule.csv HYDRO rows for C1", reg)
+
+    def test_relieve_context_trims_old_tool_results_and_arguments_but_keeps_the_last_calls(self):
+        import harness
+        messages = [{"role": "system", "content": "sys"}]
+        for i in range(6):
+            messages.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c%d" % i, "type": "function",
+                 "function": {"name": "exec", "arguments": json.dumps({"command": "x" * 3000})}}]})
+            messages.append({"role": "tool", "tool_call_id": "c%d" % i, "content": "y" * 4000})
+        freed = harness._relieve_context(messages, keep_recent=2, min_chars=300, head=200, tail=120,
+                                         trim_arguments=True)
+        self.assertGreater(freed, 3000)
+        calls = [m for m in messages if m.get("role") == "assistant"]
+        # the last two calls stay intact; older arguments become a valid JSON note
+        for m in calls[-2:]:
+            self.assertGreater(len(m["tool_calls"][0]["function"]["arguments"]), 2500)
+        self.assertEqual(calls[0]["tool_calls"][0]["function"]["arguments"], harness.CONTEXT_RELIEF_ARG_NOTE)
+        self.assertIsInstance(json.loads(calls[0]["tool_calls"][0]["function"]["arguments"]), dict)
+        self.assertEqual(calls[0]["tool_calls"][0]["id"], "c0")
+        tools = [m for m in messages if m["role"] == "tool"]
+        self.assertLess(len(tools[0]["content"]), 500)
+        self.assertEqual(len(tools[-1]["content"]), 4000)
+        self.assertEqual(len(messages[0]["content"]), 3)
+
+    async def test_ensure_relieves_context_and_sizes_the_output_cap_to_the_window(self):
+        import harness as harness_module
+        from ple_agent.model import guarded_output_cap
+
+        class RecordingModel(ScriptedModel):
+            def __init__(self, script, last_in):
+                super().__init__(script)
+                self.last_input_tokens = last_in
+                self.last_output_tokens = 1330
+                self.last_output_appended = True
+                self.kwargs = []
+
+            async def chat(self, messages, tools=None, **kwargs):
+                self.kwargs.append(kwargs)
+                return await super().chat(messages, tools, **kwargs)
+
+        old_calls, old_ensure = harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS
+        harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = 3, 2
+        try:
+            session = FakeSession("Write the report to /app/report.md.")
+            big = lambda i: ToolCall(id="c%d" % i, name="exec",
+                                     arguments=json.dumps({"command": "x" * 3000}))
+            model = RecordingModel([
+                Reply(tool_calls=[big(1)], finish_reason="tool_calls"),
+                Reply(tool_calls=[big(2)], finish_reason="tool_calls"),
+                Reply(tool_calls=[big(3)], finish_reason="tool_calls"),
+                Reply(content="Explored only."),
+                Reply(tool_calls=[write_call("/app/report.md", "# Report\n")], finish_reason="tool_calls"),
+            ], last_in=30000)
+            await solve(session, model)
+        finally:
+            harness_module.MAX_MODEL_CALLS, harness_module.ENSURE_EXTRA_CALLS = old_calls, old_ensure
+        relief = [lg for lg in session.logs if "ensure 1 context relief" in lg]
+        self.assertTrue(relief, "ensure must relieve context before its first chat")
+        freed = int(relief[0].split("freed ~")[1].split(" ")[0])
+        self.assertGreater(freed, 500)
+        # The ensure call gets an explicit cap computed from the relieved estimate, not the
+        # unrelieved 32,430 which would force the 512 floor.
+        self.assertGreater(model.kwargs[-1].get("max_output_tokens", 0), 512)
+        self.assertLessEqual(model.kwargs[-1]["max_output_tokens"],
+                             guarded_output_cap(30000 + 1330 + 600 - freed))
 
 
 if __name__ == "__main__":

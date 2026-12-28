@@ -173,6 +173,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     gate_announced = False
     refused_answers = 0
     stale_nudges = 0
+    zip_problem_history: set[str] = set()
     last_tool_error = ""
     tool_error_repeat = 0
     truncated_tool_rounds = 0
@@ -291,7 +292,16 @@ async def solve(session, model: ModelClient | None = None) -> str:
                 after_ok = bool(after_state.get("checked")) and not after_zip
                 if after_zip:
                     if after_zip != before_problems:
-                        messages.append({"role": "user", "content": _zip_fix_prompt(after_zip, model_calls)})
+                        # P0-11: a problem seen in an earlier check that is back after this edit is
+                        # flagged as a REGRESSION in the fix prompt (4th smoke call 20 rebuilt
+                        # schedule.csv and resurrected the accepted-HYDRO rows fixed at call 18).
+                        regressed = [p for p in after_zip
+                                     if p in zip_problem_history and p not in before_problems]
+                        if regressed:
+                            await session.log(f"zip regression at call {model_calls}: "
+                                              + "; ".join(regressed[:3])[:400])
+                        messages.append({"role": "user",
+                                         "content": _zip_fix_prompt(after_zip, model_calls, regressed)})
                         await session.log(f"zip check at call {model_calls}: " + "; ".join(after_zip[:6]))
                     elif before_state.get("checked") and stale_nudges < 3:
                         # P0-8b: the model edited submission_temp/*.csv but never rebuilt the archive,
@@ -307,6 +317,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
                         messages.append({"role": "user", "content": _zip_passed_prompt(
                             calls_left, _register_info_from_state(after_state))})
                     await session.log(f"zip check at call {model_calls}: ok")
+                zip_problem_history.update(after_zip)
             # 2026-12-22 밤샘 5차: 같은 실패가 두 번 연속 나오면(실측: DXF 경계 추출에 7콜 소진)
             # 같은 경로를 반복하지 말고 다른 입력·방법으로 전환하도록 한 번만 안내한다.
             if tool_error_sig:
@@ -733,10 +744,14 @@ def _stage_coverage(tables):
         for stage in sorted(missing):
             cids = missing[stage]
             shown = ", ".join(cids[:8]) + (" ..." if len(cids) > 8 else "")
+            # P0-11: the old "… or drop the stage from flush_plan.csv" wording taught the model to
+            # shrink flush_plan to HYDRO + INITIAL_FLUSH (4th smoke call 20: rebuilt schedule.csv from
+            # it, lost H15 and H02/H03). Say APPEND and forbid a rebuild of the schedule instead.
             problems.append(
-                sched_name + ": no schedule activity for stage " + stage + " on circuit(s) " + shown
-                + " — " + plan_name + " lists it; add " + sched_name + " row(s) with stage " + stage
-                + " (start_h, finish_h) or drop the stage from " + plan_name)
+                sched_name + ": missing stage " + stage + " rows for " + shown + " (" + plan_name
+                + " lists it) — APPEND a " + sched_name + " row per circuit for stage " + stage
+                + " with start_h, finish_h; keep every existing row and its skid_id; do NOT rebuild "
+                + sched_name)
     return problems
 
 def _circuit_coverage(tables):
@@ -1431,10 +1446,11 @@ def _hydro_checks(tables, task_root):
         if (pd is not None and pd > 1e-9) or span.get(cid, 0.0) > 1e-9:
             bad_accepted.append(cid)
     if bad_accepted:
-        problems.append(pname + ": " + ",".join(bad_accepted) + " HYDRO is already accepted in the test "
-                        "record (its pressure chart is on file) and must not be retested — delete their "
-                        "schedule HYDRO rows and set flush_plan HYDRO duration 0 (a positive HYDRO span "
-                        "is read as a retest and breaks H12/H18)")
+        # P0-11: short imperative — name the exact rows to delete; forbid rebuilding either CSV.
+        problems.append(
+            "DELETE schedule.csv HYDRO rows for " + ",".join(bad_accepted) + "; set those rows in "
+            + pname + " to duration_h=0 (accepted test on file — no retest; a positive HYDRO span fails "
+            "H12/H18). Edit only those rows in place; do NOT rebuild either CSV")
     bad_owed = []
     for cid in sorted(circuits - accepted):
         row = plan_h.get(cid)
@@ -2250,19 +2266,27 @@ def _pivot_prompt(signature: str) -> str:
     )
 
 
-def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
+def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] | None = None) -> str:
     left = max(0, MAX_MODEL_CALLS - model_calls)
     # P0-9: compressed (1,445 -> ~950 chars) — two consecutive zip messages in P0-8d pushed the
     # input to 31,922/32,768 tokens and calls 18-20 were cut off before they could edit anything.
+    # P0-11: a problem that had been fixed and came back after the last edit is marked REGRESSION;
+    # the fix must edit the named rows in place, never rebuild a whole CSV (4th smoke call 20).
+    reg = ("REGRESSION — your last edit brought back a problem that was already fixed: "
+           + "; ".join(str(r)[:160] for r in (regressed or [])[:2]) + ". Undo that edit or fix only it. "
+           if regressed else "")
     return (
         "SUBMISSION CHECK FAILED — the archive is not a complete submission yet: "
         + "; ".join(problems[:8])
-        + f". Fix every item now ({left} model calls left) and rebuild the zip in the SAME exec call. "
+        + ". " + reg
+        + f"Fix every item now ({left} model calls left) and rebuild the zip in the SAME exec call. "
           "Keep each fix SHORT — do NOT rewrite all the files in one large exec heredoc (it is cut off): "
           "Fix ONLY the files named above, one short call each — a small write_file patch (append=true for "
           "rows) or a python3 script under ~15 lines that reads the member, edits it and rebuilds "
           "output/submission.zip (zipfile) in the same call; an edit saved only to a temp folder is not "
-          "inside the archive and is not graded. Real formats: xlsx=openpyxl, dxf=ezdxf, pdf=reportlab, "
+          "inside the archive and is not graded. Patch only the named rows and keep every other row "
+          "(skid_id, volumes, HYDRO duration 0): NEVER rebuild a whole CSV from another file. "
+          "Real formats: xlsx=openpyxl, dxf=ezdxf, pdf=reportlab, "
           "csv/json/md=text. Replace every `--`/blank skeleton row and every empty JSON object or zero "
           "total with numbers you actually computed in python3. For constraint_register.csv add the hard "
           "rows listed above with the real document code (never SPEC), clause, value and items_bound — "
@@ -2363,10 +2387,26 @@ def _low_context_prompt(remaining_tokens: int) -> str:
 CONTEXT_RELIEF_TRIGGER = 3500
 CONTEXT_RELIEF_KEEP = 4
 CONTEXT_RELIEF_MIN_CHARS = 1500
+# P0-11: the ensure rounds run after the last model call, when the window is nearly full (4th smoke:
+# ensure 1-3 at in 30,549/31,147/31,745 of 32,768 -> every tool call cut off at 2,118/819/512 tokens
+# and the accepted-HYDRO fix never landed). ensure now applies a stronger relief before each chat:
+# older assistant tool-call arguments (each exec heredoc is ~2,000 chars) are replaced with a short
+# note and older tool results shrink to head+tail, keeping only the last ENSURE_RELIEF_KEEP of each.
+ENSURE_RELIEF_KEEP = 2
+ENSURE_RELIEF_MIN_CHARS = 300
+CONTEXT_RELIEF_ARG_MIN_CHARS = 400
+CONTEXT_RELIEF_NOTE = "\n…[older tool output shortened to free context — re-run the command if you need it again]\n"
+CONTEXT_RELIEF_ARG_NOTE = "{\"note\": \"(older tool call arguments omitted to free context; re-run a short command if needed)\"}"
 
 
-def _relieve_context(messages: list[dict], keep_recent: int = CONTEXT_RELIEF_KEEP) -> int:
-    """Shorten older tool results in place; returns the estimated number of tokens freed."""
+def _relieve_context(messages: list[dict], keep_recent: int = CONTEXT_RELIEF_KEEP,
+                     min_chars: int = CONTEXT_RELIEF_MIN_CHARS, head: int = 500, tail: int = 300,
+                     trim_arguments: bool = False) -> int:
+    """Shorten older tool results in place; returns the estimated number of tokens freed.
+
+    P0-11: with trim_arguments=True the arguments of older assistant tool calls are also replaced
+    by a short valid JSON note (never truncated mid-string), keeping the last keep_recent calls.
+    """
     tool_idx = [i for i, m in enumerate(messages)
                 if isinstance(m, dict) and m.get("role") == "tool"]
     keep = set(tool_idx[-keep_recent:]) if keep_recent > 0 else set()
@@ -2375,12 +2415,27 @@ def _relieve_context(messages: list[dict], keep_recent: int = CONTEXT_RELIEF_KEE
         if i in keep:
             continue
         content = str(messages[i].get("content") or "")
-        if len(content) <= CONTEXT_RELIEF_MIN_CHARS:
+        if len(content) <= min_chars:
             continue
-        new = (content[:500] + "\n…[older tool output shortened to free context — re-run the command if "
-               "you need it again]\n" + content[-300:])
+        new = content[:head] + CONTEXT_RELIEF_NOTE + (content[-tail:] if tail > 0 else "")
         freed += max(0, (len(content) - len(new)) // 4)
         messages[i]["content"] = new
+    if trim_arguments:
+        call_idx = [i for i, m in enumerate(messages)
+                    if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")]
+        keep_calls = set(call_idx[-keep_recent:]) if keep_recent > 0 else set()
+        for i in call_idx:
+            if i in keep_calls:
+                continue
+            for call in messages[i].get("tool_calls") or []:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(fn, dict):
+                    continue
+                args = fn.get("arguments")
+                if not isinstance(args, str) or len(args) <= CONTEXT_RELIEF_ARG_MIN_CHARS:
+                    continue
+                freed += max(0, (len(args) - len(CONTEXT_RELIEF_ARG_NOTE)) // 4)
+                fn["arguments"] = CONTEXT_RELIEF_ARG_NOTE
     return freed
 
 
@@ -2583,8 +2638,23 @@ async def _ensure_deliverables(client: ModelClient, messages: list[dict], tools:
                   "the archive at its exact path with exec + python3 (zipfile) — then reply with a one-paragraph summary."
             )
         messages.append({"role": "user", "content": content})
+        # P0-11: ensure runs with the window nearly full (4th smoke: in 30,549 -> out cut at 2,118,
+        # then 819, then 512; no edit landed). Free context first, then size the output cap to it.
+        ensure_est = 0
+        if getattr(client, "last_input_tokens", 0):
+            ensure_est = next_input_estimate(client.last_input_tokens, client.last_output_tokens,
+                                              getattr(client, "last_output_appended", True))
+            if ensure_est > context_window() - CONTEXT_RELIEF_TRIGGER:
+                freed = _relieve_context(messages, keep_recent=ENSURE_RELIEF_KEEP,
+                                         min_chars=ENSURE_RELIEF_MIN_CHARS, head=200, tail=120,
+                                         trim_arguments=True)
+                if freed:
+                    ensure_est = max(0, ensure_est - freed)
+                    await session.log(f"ensure {attempt + 1} context relief: freed ~{freed} tokens "
+                                      f"est_input={ensure_est}")
         try:
-            reply = await client.chat(messages, offered)
+            reply = await client.chat(messages, offered,
+                                      max_output_tokens=guarded_output_cap(ensure_est) if ensure_est else None)
         except (ModelError, Cancelled):
             break
         await _report_usage(session, client.model, reply)
