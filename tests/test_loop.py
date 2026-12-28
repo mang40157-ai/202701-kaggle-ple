@@ -1724,8 +1724,38 @@ class P10DurationGateTest(unittest.TestCase):
         short = self._sched(c1_flush=(0, 8), c1_clean=(8, 16), c2_hold=None)
         joined = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": short},
                                            m602=True)["invalid"])
-        self.assertIn("M-602 no-bypass rows: PMP-101 2,400 gal", joined)
+        self.assertIn("M-602: PMP-101 2,400", joined)
         self.assertNotIn("HX-201A", joined)
+
+    def test_zip_check_line_stays_inside_the_tool_result_clip(self):
+        # P0-10b: a skeleton archive with many problems produced a 5,229-char PLE_ZIP_CHECK line;
+        # the exec tool clips at 4,500 (head + tail) and the parsed check was lost. The printed
+        # line must hold at most 8 shortened problems and stay under 4,000 chars.
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+        rows = ["C%d,INITIAL_FLUSH,FS-600-A,1,50,8,30000,30000,1,RETAIN_AND_TOP_UP" % i
+                for i in range(1, 9)]
+        files = {"flush_plan.csv": self.HDR + "\n".join(rows) + "\n",
+                 "schedule.csv": self.SHDR}
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        self.assertLess(len(line), 4000)
+        res = json.loads(line.split("=", 1)[1])
+        self.assertLessEqual(len(res["invalid"]), 8)
+        self.assertGreaterEqual(res["invalid_total"], len(res["invalid"]))
 
     def test_cancelled_standard_is_not_used_for_the_periods(self):
         # the cancelled 2005 UFC says 48 h / 30-60 days; the current edition's 24 h / 14 days must win

@@ -1986,12 +1986,11 @@ def _duration_checks(tables, task_root):
                         "may hold at the same time" % (ex[2], ex[1], ", ".join(x[0] for x in short["HOLD"][:8])))
     if detail:
         nb = _nobypass_holdup(task_root)
-        extra = (" (V_f = pipework + hold-up of components NOT bypassed, 3.6; M-602 no-bypass rows: "
-                 + ", ".join("%s %s gal" % (t, format(int(v), ",")) for t, v in nb[:4])
-                 + " — add the one(s) in the circuit to its pipework volume)") if nb else ""
-        problems.append(pname + ": stage spans fall short of the occupied hours the declared flow needs "
-                        "(n x V_f / (q x 60) + required periods, 23 25 16 3.10(b)) — " + "; ".join(detail[:4])
-                        + " — extend those start_h..finish_h to cover the need" + extra)
+        extra = (" — V_f=pipework+no-bypass hold-up (M-602: "
+                 + ", ".join("%s %s" % (t, format(int(v), ",")) for t, v in nb[:3]) + " gal)") if nb else ""
+        dtext = "; ".join(detail[:1]) + ((" (+%d more circuits)" % (len(detail) - 1)) if len(detail) > 1 else "")
+        problems.append(pname + ": extend stage spans to the occupied hours the flow needs "
+                        "(n x V_f/(q x 60) + periods, 23 25 16 3.10(b)): " + dtext + extra)
     if len(vf) >= 2 and len(set(round(x, 2) for x in vf.values())) == 1:
         problems.append(pname + ": circuit_volume_gal is %.2f on every circuit — the FLUSH volume differs per "
                         "circuit (pipework by isometric + hold-up of components NOT bypassed, 23 25 16 "
@@ -2144,7 +2143,18 @@ try:
     check()
 except Exception as exc:
     res["invalid"].append("zip check failed: " + str(exc)[:120])
-print("PLE_ZIP_CHECK=" + json.dumps(res, ensure_ascii=False))
+# P0-10b: the exec tool clips output over 4,500 chars (head + tail), which cut the PLE_ZIP_CHECK
+# line in half on a skeleton archive (5,229 chars at call 28 -> "check returned no result" and 12
+# calls lost). Keep the line small: at most 8 problems (the register help stays whole), and drop
+# items from the end until the JSON fits under 4,000 chars.
+_inv = [str(x) for x in res.get("invalid", [])]
+res["invalid_total"] = len(_inv)
+res["invalid"] = _inv[:8]
+_s = json.dumps(res, ensure_ascii=False)
+while len(_s) > 4000 and len(res["invalid"]) > 1:
+    res["invalid"] = res["invalid"][:-1]
+    _s = json.dumps(res, ensure_ascii=False)
+print("PLE_ZIP_CHECK=" + _s)
 '''
 
 
