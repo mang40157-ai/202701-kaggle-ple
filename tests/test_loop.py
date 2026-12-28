@@ -969,16 +969,17 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("clause", joined)
         self.assertIn("5.3.7", joined)
 
-    def test_gate_prompt_mentions_register_document_code(self):
+    def test_gate_prompt_keeps_the_p0_6_wording(self):
+        """P0-7b: a register hint in the call-8 gate prompt changed the greedy trajectory (P0-7 smoke
+        0.0). The gate prompt must stay as in P0-6; register guidance lives in the zip prompts."""
         import harness
         from ple_agent.parse import parse_input
 
         instruction = "Write the final report to /app/report.md."
         parsed = parse_input(instruction)
         prompt = harness._gate_prompt(parsed, FakeSession(instruction), 8)
-        self.assertIn("constraint_register.csv", prompt)
-        self.assertIn("document code from the filename", prompt)
-        self.assertIn("hard requirement missing", prompt)
+        self.assertIn("FS-1200-A", prompt)
+        self.assertNotIn("constraint_register.csv", prompt)
 
     async def test_low_context_guard_shrinks_the_cap_and_guides_short_patches(self):
         """P0-5b: the P0-4 smoke cut calls 18-20 because remaining context (2,825 → 2,591) was

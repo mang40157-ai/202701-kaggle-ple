@@ -1211,12 +1211,10 @@ def _gate_tools(schemas: list[dict]) -> list[dict]:
 
 
 def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
+    # P0-7b: a register hint added to the call-8 gate prompt changed the greedy trajectory so much that
+    # the P0-7 smoke wrote one-row C2-only skeletons (valid 0.0). The gate prompt stays byte-identical
+    # to P0-6; the register guidance goes only into the zip fix/passed prompts that follow a zip check.
     missing = _missing_deliverables(parsed, session)
-    reg_hint = (
-        " For constraint_register.csv, record every requirement you apply as you read the documents: real "
-        "document code from the filename, clause/section/table number, requirement, value used, items_bound "
-        "— a hard requirement missing from the register makes every family it governs count as not passed."
-    )
     if not missing:
         problems = _zip_problems(session)
         return (
@@ -1228,7 +1226,7 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
             "path, and rebuild the zip. Do not answer with prose only. First write only the schema the "
             "instructions name for each deliverable (CSV header row, JSON keys, section headings), then "
             "fill in the values you computed; copy rented unit IDs exactly as written in the task documents "
-            "(e.g. `FS-1200-A`, not `FS-1200`)." + reg_hint
+            "(e.g. `FS-1200-A`, not `FS-1200`)."
         )
     return (
         f"STOP EXPLORING. You have used {model_calls} of {MAX_MODEL_CALLS} model calls and these named "
@@ -1240,7 +1238,7 @@ def _gate_prompt(parsed: dict, session, model_calls: int) -> str:
         "read and improve it. Do not answer with prose only. First write only the schema the instructions "
         "name for each deliverable (CSV header row, JSON keys, section headings), then fill in the values "
         "you computed; copy rented unit IDs exactly as written in the task documents (e.g. `FS-1200-A`, "
-        "not `FS-1200`)." + reg_hint
+        "not `FS-1200`)."
     )
 
 
