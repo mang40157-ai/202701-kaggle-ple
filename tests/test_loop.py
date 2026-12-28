@@ -1962,5 +1962,194 @@ class P11ContextRegressionTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("C2,HYDRO,NONE,2", plan_txt)
 
 
+class P12ScheduleRepairTest(unittest.IsolatedAsyncioTestCase):
+    """P0-12: deterministic schedule repair — merge split (circuit, stage) rows, copy skid_id from
+    flush_plan, sequence on one crew inside precedence / delivery / chemical lead-time limits."""
+
+    PLAN_HDR = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,circuit_volume_gal,passes,duration_h\n")
+    SCHED_HDR = ("activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,"
+                 "water_draw_gal\n")
+    UNITS = ("Three flush skids are AVAILABLE to this scope: FS-600-A, FS-600-B and FS-1200-A. "
+             "No unit may serve two circuits at the same time. No more than 2 crews may be deployed.")
+    DELIVERY = ("FS-1200-A is delivered to site at hour 48; it cannot be booked before that hour.")
+
+    @staticmethod
+    def _docx_bytes(text: str) -> bytes:
+        import io
+        import zipfile
+        body = "".join("<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % ln for ln in text.splitlines())
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body>' + body + '</w:body></w:document>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", xml)
+        return buf.getvalue()
+
+    @staticmethod
+    def _xlsx_bytes(rows) -> bytes:
+        import io
+        import zipfile
+
+        def col(n):
+            s = ""
+            while n > 0:
+                n, r = divmod(n - 1, 26)
+                s = chr(65 + r) + s
+            return s
+
+        sheet = []
+        for i, row in enumerate(rows, 1):
+            cells = []
+            for j, val in enumerate(row):
+                ref = col(j + 1) + str(i)
+                if isinstance(val, (int, float)):
+                    cells.append('<c r="%s"><v>%s</v></c>' % (ref, val))
+                else:
+                    v = str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    cells.append('<c r="%s" t="inlineStr"><is><t>%s</t></is></c>' % (ref, v))
+            sheet.append('<row r="%d">%s</row>' % (i, "".join(cells)))
+        sx = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<sheetData>' + "".join(sheet) + '</sheetData></worksheet>')
+        wb = ('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+              'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+              '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        rels = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Type="ws" Target="worksheets/sheet1.xml" Id="rId1"/></Relationships>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("xl/workbook.xml", wb)
+            z.writestr("xl/_rels/workbook.xml.rels", rels)
+            z.writestr("xl/worksheets/sheet1.xml", sx)
+        return buf.getvalue()
+
+    def _run_repair(self, files: dict):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "site"))
+            with open(os.path.join(td, "site", "SW-01_Scope.docx"), "wb") as fh:
+                fh.write(self._docx_bytes(self.UNITS + "\n" + self.DELIVERY))
+            with open(os.path.join(td, "site", "SW-04_Power.xlsx"), "wb") as fh:
+                fh.write(self._xlsx_bytes([["Tie-in Location", "Available kW for Flush Equipment"],
+                                           ["MER-1", 150], ["ROOF", 45]]))
+            with open(os.path.join(td, "site", "M-603_Tie-In.xlsx"), "wb") as fh:
+                fh.write(self._xlsx_bytes([["Tag", "Circuit Designation", "Tie-in Location"],
+                                           ["T1", "C1", "MER-1"], ["T2", "C7", "ROOF"]]))
+            zp = os.path.join(td, "submission.zip")
+            with zipfile.ZipFile(zp, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = (harness._SCHEDULE_REPAIR_TEMPLATE.replace("__ZIP_PATH__", repr(zp))
+                      .replace("__TASK_ROOT__", repr(td)))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "repair", "exec"), {})
+            z = zipfile.ZipFile(zp)
+            sched = z.read("schedule.csv").decode("utf-8")
+            plan = z.read("flush_plan.csv").decode("utf-8")
+        return out.getvalue(), sched, plan
+
+    def test_repair_gate_matches_schedule_or_power_problems_only(self):
+        import harness
+        self.assertTrue(harness._schedule_repair_needed(
+            ["schedule.csv: crew CREW1 is double-booked on C1/INITIAL_FLUSH [0-10 h] and ..."]))
+        self.assertTrue(harness._schedule_repair_needed(
+            ["schedule.csv: stage order — C1/CHEM_CLEAN starts at 110 h before INITIAL_FLUSH ends"]))
+        self.assertTrue(harness._schedule_repair_needed(
+            ["schedule.csv: ROOF draws 75 kW at 70.0 h (C7/DRAIN_RINSE) against the 45 kW"]))
+        self.assertFalse(harness._schedule_repair_needed(
+            ["resources.json has too little content (dummy/placeholder)"]))
+
+    def test_repair_merges_rows_copies_skid_and_sequences_with_lead_time(self):
+        plan = (self.PLAN_HDR +
+                "C1,HYDRO,NONE,0,,30000,0,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,30000,1,10\n"
+                "C7,HYDRO,NONE,0,,4000,0,2\n"
+                "C7,INITIAL_FLUSH,FS-600-A,1,50,4000,1,10\n")
+        sched = (self.SCHED_HDR +
+                 "ACT-1,C1,INITIAL_FLUSH,,100,110,FS-600-B,CREW1,1000\n"
+                 "ACT-3,C1,INITIAL_FLUSH,,200,215,FS-1200-A,CREW1,1000\n"
+                 "ACT-2,C1,CHEM_CLEAN,,110,120,FS-600-B,CREW2,500\n"
+                 "ACT-4,C7,HYDRO,,0,10,NONE,CREW1,0\n"
+                 "ACT-5,C7,INITIAL_FLUSH,,0,15,FS-1200-A,CREW2,1000\n"
+                 "ACT-6,C7,CHEM_CLEAN,,5,20,FS-1200-A,CREW1,500\n")
+        chem = ("circuit_id,stage,product_id,target_ppm\n"
+                "C1,CHEM_CLEAN,CHEM-01,100\nC7,CHEM_CLEAN,CHEM-01,100\n")
+        res = json.dumps({"chemical_orders": [{"product_id": "CHEM-01", "packages": 2,
+                                               "lead_days": 5, "order_by_day": -2}]})
+        out, new_sched, _ = self._run_repair({
+            "flush_plan.csv": plan, "schedule.csv": sched,
+            "chemistry_plan.csv": chem, "resources.json": res})
+        self.assertIn("__schedule_repair__ rows=5 merged=1", out)
+        import csv
+        import io
+        rows = list(csv.DictReader(io.StringIO(new_sched)))
+        self.assertEqual(len(rows), 5)
+        by = {(r["circuit_id"], r["stage"]): r for r in rows}
+        self.assertEqual(set(by), {("C1", "INITIAL_FLUSH"), ("C1", "CHEM_CLEAN"),
+                                   ("C7", "HYDRO"), ("C7", "INITIAL_FLUSH"), ("C7", "CHEM_CLEAN")})
+        # skid_id is the flush_plan unit (H15): not the model's FS-600-B / FS-1200-A
+        self.assertEqual(by[("C1", "INITIAL_FLUSH")]["skid_id"], "FS-600-A")
+        self.assertEqual(by[("C7", "INITIAL_FLUSH")]["skid_id"], "FS-600-A")
+        self.assertEqual(by[("C7", "HYDRO")]["skid_id"], "NONE")
+        spans = {k: (float(r["start_h"]), float(r["finish_h"])) for k, r in by.items()}
+        # required minimum: (30000 gal)/(50 gpm x 60) = 10 h, with margin
+        self.assertGreaterEqual(spans[("C1", "INITIAL_FLUSH")][1] - spans[("C1", "INITIAL_FLUSH")][0], 10.0)
+        # precedence HYDRO -> INITIAL_FLUSH -> CHEM_CLEAN
+        self.assertLessEqual(spans[("C7", "HYDRO")][1], spans[("C7", "INITIAL_FLUSH")][0] + 1e-6)
+        self.assertLessEqual(spans[("C7", "INITIAL_FLUSH")][1], spans[("C7", "CHEM_CLEAN")][0] + 1e-6)
+        self.assertLessEqual(spans[("C1", "INITIAL_FLUSH")][1], spans[("C1", "CHEM_CLEAN")][0] + 1e-6)
+        # chemical lead time: order_by_day -2 + lead 5 d = day 3 = 72 h
+        self.assertGreaterEqual(spans[("C1", "CHEM_CLEAN")][0], 72.0 - 1e-6)
+        # one crew identity, no overlap of attended work
+        crews = {r["crew_id"] for r in rows if r["stage"] != "HOLD"}
+        self.assertEqual(len(crews), 1)
+        attended = sorted(spans[k] for k, r in by.items() if r["crew_id"] not in ("NONE", ""))
+        for (a0, a1), (b0, b1) in zip(attended, attended[1:]):
+            self.assertLessEqual(a1, b0 + 1e-6)
+
+    async def test_repair_schedule_wrapper_logs_marker_and_skips_other_problems(self):
+        import harness
+
+        class Tools:
+            project_root = "/app"
+
+            def __init__(self):
+                self.commands = []
+
+            async def run(self, name, arguments):
+                self.commands.append((name, arguments))
+                return {"ok": True, "output": "noise\n__schedule_repair__ rows=5 merged=1 "
+                                               "makespan=42.5 crews=CREW-1 units=FS-600-A\n"}
+
+        class Session:
+            workdir = "/app"
+
+            def __init__(self):
+                self.logs = []
+
+            async def log(self, text):
+                self.logs.append(text)
+
+        parsed = {"deliverables": ["/app/output/submission.zip"]}
+        tools, session = Tools(), Session()
+        ok = await harness._repair_schedule(tools, session, parsed,
+                                             ["schedule.csv: stage order — C1/CHEM_CLEAN ..."])
+        self.assertTrue(ok)
+        self.assertEqual(len(tools.commands), 1)
+        self.assertNotIn("__TASK_ROOT__", tools.commands[0][1]["command"])
+        self.assertTrue(any("auto-repair schedule:" in lg for lg in session.logs))
+        tools2 = Tools()
+        self.assertFalse(await harness._repair_schedule(tools2, session, parsed,
+                                                        ["resources.json has too little content"]))
+        self.assertEqual(tools2.commands, [])
+
+
 if __name__ == "__main__":
     unittest.main()
