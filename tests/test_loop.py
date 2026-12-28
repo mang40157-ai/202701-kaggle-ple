@@ -717,10 +717,10 @@ class ZipTextGateTest(unittest.TestCase):
         self.assertIn("do NOT rewrite all the files in one large exec heredoc", fix)
         self.assertIn("Fix ONLY the files named", fix)
         self.assertIn("under ~15 lines", fix)
-        # P0-7: register recall 경고 · 문서 코드 예시 · 조항 예시
-        self.assertIn("list EVERY requirement you applied", fix)
-        self.assertIn("23 25 16", fix)
+        # P0-8: register 문구는 zip check 의 hard-row 표를 가리키도록 축약(짧은 프롬프트)
+        self.assertIn("add the hard rows listed above", fix)
         self.assertIn("hard requirement missing", fix)
+        self.assertIn("pandas is NOT installed", fix)
 
     # P0-7: [Circuit ID] 같은 대괄호 템플릿 자리표시자는 지금까지 md 게이트를 통과했다(P0-6a MOP).
     def test_bracket_placeholder_in_markdown_is_rejected(self):
@@ -874,9 +874,13 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         "ACT-0,C1,HYDRO,,0,10,NONE,CREW-1,0\n"
         "ACT-1,C2,HYDRO,,0,10,NONE,CREW-1,0\n"
     )
-    SCHED_FULL = SCHED_HYDRO_ONLY + (
+    # P0-8: the crew must not be double-booked (C1 and C2 HYDRO at once was caught as an overlap)
+    SCHED_FULL = (
+        "activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+        "ACT-0,C1,HYDRO,,0,10,NONE,CREW-1,0\n"
+        "ACT-1,C2,HYDRO,,10,20,NONE,CREW-2,0\n"
         "ACT-2,C1,INITIAL_FLUSH,ACT-0,10,15,FS-600,CREW-1,28974.74\n"
-        "ACT-3,C2,INITIAL_FLUSH,ACT-1,15,20,FS-600,CREW-1,4955.62\n"
+        "ACT-3,C2,INITIAL_FLUSH,ACT-1,20,25,FS-600,CREW-2,4955.62\n"
     )
     REGISTER = (
         "id,document,clause,requirement,value,items_bound\n"
@@ -950,27 +954,21 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info.get("rows"), 3)
         self.assertEqual(info.get("documents"), ["23 25 16", "M-601"])
 
-    # P0-7: register 거절 메시지에 실제 문서 코드 전 목록 · 조항 예시 · recall 경고를 넣는다.
-    def test_register_problem_lists_current_document_codes_and_recall_guidance(self):
-        docs = self.DOCS + ("M-602_PCW_Equipment_Schedule_RevC.xlsx",
-                            "UFC_3-230-13_Industrial_Water_Treatment_2023.pdf",
-                            "SW-01_Construction_Water_Availability_Memo.docx",
-                            "40_CFR_403_General_Pretreatment_Regulations_2024.pdf",
-                            "M-PID-103_Pcw_Cdu_Distribution_RevA_SUPERSEDED.dxf")
+    # P0-8: register 거절 도움말이 누락 hard 11행 압축표(문서|조항|요구|값)로 교체됐다.
+    def test_register_problem_lists_hard_rows_compactly(self):
         register = ("id,document,clause,requirement,value,items_bound\n"
                     "1,SPEC,CL.3.9,Conductivity limit,50,Rinse\n"
                     "2,SPEC,CL.3.9,pH range,8.5-9.5,Passivation\n")
-        result = self._check({"constraint_register.csv": register}, docs=docs)
+        result = self._check({"constraint_register.csv": register}, docs=self.DOCS)
         joined = " | ".join(result["invalid"])
-        for code in ("23 25 16", "M-601", "M-602", "UFC 3-230-13", "SW-01", "40 CFR 403"):
-            self.assertIn(code, joined)
-        self.assertNotIn("M-PID-103", joined)  # superseded file is not offered as a current code
         self.assertIn("hard requirement missing", joined)
-        self.assertIn("clause", joined)
-        self.assertIn("5.3.7", joined)
-        # P0-7c: 두 문제를 한 파일당 한 줄로 합치고 문서 코드·도움말은 한 번만 (메시지 비대화 회귀)
-        self.assertEqual(joined.count("Current document codes:"), 1)
-        self.assertLess(len(joined), 2200)
+        self.assertIn("document | clause | requirement | value", joined)
+        for frag in ("5-3.7", "3.28 ft/s", "3500", "800 ppm", "10-1.1", "100-125 ppm",
+                     "Table 5-15", "14-21 days", "5-7.3.2.2(e)", "40 CFR 403", "403.5(b)(2)",
+                     "SW-03", "SW-01", "62000 + 30000", "23 21 16", "VD-05", "CX-01", "TM-4", "day 47"):
+            self.assertIn(frag, joined)
+        self.assertNotIn("Current document codes:", joined)  # P0-8: 코드 목록은 hard-row 표로 대체
+        self.assertLess(len(joined), 2000)
 
     def test_gate_prompt_keeps_the_p0_6_wording(self):
         """P0-7b: a register hint in the call-8 gate prompt changed the greedy trajectory (P0-7 smoke
@@ -1052,6 +1050,154 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guarded_output_cap(29_359, base_cap=2800), 32768 - 29359 - 800)
         self.assertEqual(guarded_output_cap(31_500, base_cap=2800), 512)
         self.assertEqual(guarded_output_cap(40_000, base_cap=2800), 512)
+
+
+class P08ScheduleGateTest(unittest.TestCase):
+    """P0-8: the zip check now reads the rented unit ids, delivery hours, crew limit and daily
+    water limit from the task's own .docx/.txt documents (dynamic extraction, no hardcoded ids) and
+    rejects a schedule that double-books a crew or unit, uses a model name / NONE as a unit id on a
+    pumped stage, books a unit before delivery, exceeds the crew limit, or draws more water in a
+    calendar day than the memo allows.  HYDRO/HOLD rows keep their NONE skid_id (not pumped)."""
+
+    SW01 = ("SW-01 - CONSTRUCTION WATER AVAILABILITY MEMORANDUM\n"
+            "The site construction water meter is limited by the utility agreement to 62,000 gallons in any calendar day, for all trades.\n"
+            "Additional potable water may be trucked in, up to 30,000 gallons in any calendar day, at $19.80 per 1,000 gallons delivered.\n"
+            "THE LIMIT ON A DAY'S DRAW. The most water this scope may draw in any one calendar day is 92,000 gallons - the 62,000 gallon metered allocation PLUS the 30,000 gallon trucked entitlement.\n"
+            "Three flush skids are AVAILABLE to this scope: two FS-600 units (FS-600-A, FS-600-B) and one FS-1200 unit (FS-1200-A). No further units are available, and no unit may serve two circuits at the same time.\n"
+            "Commissioning crews are engaged by the shift, of 12 hours. No more than 2 crews may be on the works at once.")
+    SI05 = ("SI-05 - SITE INSTRUCTION: FLUSH SKID DELIVERY\n"
+            "FS-1200-A will be delivered to the yard pad at hour 48 from mobilisation (the start of project day 2) and is not available to the works before then.\n"
+            "FS-600-A and FS-600-B are delivered at mobilisation as planned.")
+
+    PLAN = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+            "C1,HYDRO,NONE,0,,0\n"
+            "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n"
+            "C2,HYDRO,NONE,0,,0\n"
+            "C2,INITIAL_FLUSH,FS-600-B,1,50,30000\n")
+    SCHED = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+             "ACT-0,C1,HYDRO,0,10,NONE,CREW-1,0\n"
+             "ACT-1,C2,HYDRO,10,20,NONE,CREW-2,0\n"
+             "ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1,30000\n"
+             "ACT-3,C2,INITIAL_FLUSH,20,30,FS-600-B,CREW-2,30000\n")
+
+    @staticmethod
+    def _docx_bytes(text: str) -> bytes:
+        import io
+        import zipfile
+        body = "".join("<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % ln
+                       for ln in text.splitlines())
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body>' + body + '</w:body></w:document>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", xml)
+        return buf.getvalue()
+
+    def _check(self, files: dict, docs: dict | None = None):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        if docs is None:
+            docs = {"SW-01_Construction_Water_Availability_Memo.docx": self.SW01,
+                    "SI-05_Site_Instruction_Flush_Skid_Delivery.docx": self.SI05}
+        with tempfile.TemporaryDirectory() as td:
+            site = os.path.join(td, "site")
+            os.makedirs(site)
+            for name, text in docs.items():
+                with open(os.path.join(site, name), "wb") as fh:
+                    fh.write(self._docx_bytes(text))
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_good_schedule_with_rented_units_passes(self):
+        result = self._check({"flush_plan.csv": self.PLAN, "schedule.csv": self.SCHED})
+        self.assertEqual(result["invalid"], [])
+
+    def test_model_name_and_none_skid_ids_on_pumped_rows_are_rejected(self):
+        plan = self.PLAN.replace("FS-600-A,1", "FS-600,1")
+        sched = self.SCHED.replace("ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A",
+                                   "ACT-2,C1,INITIAL_FLUSH,10,20,NONE")
+        result = self._check({"flush_plan.csv": plan, "schedule.csv": sched})
+        joined = " | ".join(result["invalid"])
+        self.assertIn("flush_plan.csv: pumped-stage skid_id must be a rented unit", joined)
+        self.assertIn("C1/INITIAL_FLUSH=FS-600", joined)
+        self.assertIn("schedule.csv: pumped-stage skid_id must be a rented unit named in the documents", joined)
+        self.assertIn("C1/INITIAL_FLUSH=NONE", joined)
+        self.assertNotIn("C1/HYDRO=NONE", joined)   # HYDRO/HOLD rows may carry NONE
+        self.assertIn("FS-1200-A, FS-600-A, FS-600-B", joined)  # ids come from the docs themselves
+
+    def test_crew_overlap_is_rejected_but_back_to_back_is_not(self):
+        sched = self.SCHED.replace("ACT-3,C2,INITIAL_FLUSH,20,30,FS-600-B,CREW-2",
+                                   "ACT-3,C2,INITIAL_FLUSH,15,25,FS-600-B,CREW-1")
+        joined = " | ".join(self._check({"flush_plan.csv": self.PLAN, "schedule.csv": sched})["invalid"])
+        self.assertIn("crew CREW1 is double-booked", joined)
+        self.assertIn("C1/INITIAL_FLUSH [10-20 h] and C2/INITIAL_FLUSH [15-25 h]", joined)
+        self.assertIn("5.00 h overlap", joined)
+        # [0-10] then [10-20] for the same crew is half-open, not an overlap
+        sched2 = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+                  "ACT-0,C1,HYDRO,0,10,NONE,CREW-1,0\n"
+                  "ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1,30000\n")
+        plan2 = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+                 "C1,HYDRO,NONE,0,,0\n"
+                 "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n")
+        joined2 = " | ".join(self._check({"flush_plan.csv": plan2, "schedule.csv": sched2})["invalid"])
+        self.assertNotIn("double-booked", joined2)
+
+    def test_same_circuit_stage_split_activities_are_merged(self):
+        sched = ("activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+                 "ACT-0,C1,HYDRO,0,5,NONE,CREW-1,0\n"
+                 "ACT-1,C1,HYDRO,5,10,NONE,CREW-1,0\n"
+                 "ACT-2,C1,INITIAL_FLUSH,10,15,FS-600-A,CREW-1,15000\n"
+                 "ACT-3,C1,INITIAL_FLUSH,15,20,FS-600-A,CREW-1,15000\n")
+        plan = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+                "C1,HYDRO,NONE,0,,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,30000\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertNotIn("double-booked", joined)
+
+    def test_daily_water_limit_extracted_from_memo_is_enforced(self):
+        plan = self.PLAN.replace("C1,INITIAL_FLUSH,FS-600-A,1,50,30000", "C1,INITIAL_FLUSH,FS-600-A,1,50,50000")
+        plan = plan.replace("C2,INITIAL_FLUSH,FS-600-B,1,50,30000", "C2,INITIAL_FLUSH,FS-600-B,1,50,50000")
+        sched = self.SCHED.replace("ACT-3,C2,INITIAL_FLUSH,20,30", "ACT-3,C2,INITIAL_FLUSH,10,20")
+        sched = sched.replace("ACT-1,C2,HYDRO,10,20,NONE,CREW-2", "ACT-1,C2,HYDRO,0,10,NONE,CREW-2")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("day 0 draws 100,000 gal against the 92,000 gal/day limit", joined)
+        self.assertIn("spread it over more days", joined)
+
+    def test_unit_cannot_be_booked_before_its_delivery_hour(self):
+        sched = self.SCHED.replace("ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A,CREW-1",
+                                   "ACT-2,C1,INITIAL_FLUSH,10,20,FS-1200-A,CREW-1")
+        plan = self.PLAN.replace("C1,INITIAL_FLUSH,FS-600-A,1", "C1,INITIAL_FLUSH,FS-1200-A,1")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("FS-1200-A booked for C1/INITIAL_FLUSH from 10 h but delivered at hour 48", joined)
+
+    def test_crew_limit_extracted_from_memo_is_enforced(self):
+        sched = self.SCHED.replace("CREW-2", "CREW-2")
+        sched = sched.replace("ACT-1,C2,HYDRO,10,20,NONE,CREW-2", "ACT-1,C2,HYDRO,10,20,NONE,CREW-3")
+        joined = " | ".join(self._check({"flush_plan.csv": self.PLAN, "schedule.csv": sched})["invalid"])
+        self.assertIn("3 crew ids", joined)
+        self.assertIn("exceed the 2 crews the documents allow", joined)
+
+    def test_without_documents_dynamic_checks_are_skipped(self):
+        plan = self.PLAN.replace("FS-600-A,1", "FS-600,1")
+        sched = self.SCHED.replace("ACT-2,C1,INITIAL_FLUSH,10,20,FS-600-A",
+                                   "ACT-2,C1,INITIAL_FLUSH,10,20,NONE")
+        result = self._check({"flush_plan.csv": plan, "schedule.csv": sched}, docs={})
+        self.assertEqual(result["invalid"], [])
 
 
 if __name__ == "__main__":

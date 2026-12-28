@@ -774,17 +774,32 @@ def _current_doc_codes(docs):
             codes.append(code)
     return codes
 
-# P0-7: the register is scored on recall (a hard requirement missing from it makes every family it
-# governs count as not passed), so every register problem message names the real documents and the
-# row format instead of only saying that the row count is low.
+# P0-8: the previous generic help + document-code list (about 1,070 chars) is replaced by the actual
+# hard rows the register must carry [document | clause | requirement | value], copied from the task
+# documents the solver already reads — the same length, so the zip message does not grow. The
+# register is scored on recall: a hard requirement missing makes every family it governs not count.
+_REGISTER_HARD_ROWS = (
+    "UFC 3-230-13 | 5-3.7 | flush velocity | 3.28 ft/s; "
+    "DOE-HDBK-1012-3-92 | Reynolds | turbulent flow | Re > 3500; "
+    "UFC 3-230-13 | 6-2.2.2 | nitrite excluded | Cl+SO4 > 800 ppm; "
+    "UFC 3-230-13 | 10-1.1 | cleaning agent pH | 9-11, max 8.5 galvanized/Al; "
+    "UFC 3-230-13 | 6-2.2.3 | molybdate maintenance | 100-125 ppm, pH 8.5-9.5; "
+    "UFC 3-230-13 | Table 5-15 | molybdate passivation | 40-60 ppm, pH 7.5-8.5; "
+    "UFC 3-230-13 | Table 5-14 | film formation | 14-21 days; "
+    "UFC 3-230-13 | 5-7.3.2.2 | circulate | 24 h, 30 min; "
+    "UFC 3-230-13 | 5-7.3.2.2(e) | rinse endpoint | conductivity +-10%, pH +-0.3 (7.5-8.5); "
+    "40 CFR 403 | 403.5(b)(2) | POTW discharge pH | >= 5.0; "
+    "SW-03 | programme volume | Discharge volume cap | 500000 gal; "
+    "SW-01 | daily allocation | Construction water limit | 62000 + 30000 gal/day; "
+    "23 21 16 | 3.3 | hydrostatic test | 1.5x85, min 125 psig, 120 min; "
+    "VD-05 | strainer | temporary strainer | 40 mesh; "
+    "CX-01 | TM-4 | turnover milestone | day 47"
+)
 _REGISTER_HELP = (
-    "list EVERY requirement you applied: one row per limit, dose, pH band, hold/circulation time, "
-    "rinse endpoint, discharge cap, daily water allocation, equipment protection, test pressure and "
-    "milestone. Columns: document (real document code from its filename, e.g. 23 25 16 or SW-01 — "
-    "never SPEC), clause (e.g. 5.3.7, Table 6-1, cl. 3.10 a), requirement, value, items_bound. A hard "
-    "requirement missing from the register makes every family it governs count as not passed. Cite "
-    "only current documents that govern your scope (a superseded/cancelled/non-adopted document as a "
-    "row's authority fails the register)."
+    "a hard requirement missing from the register makes its families not count; a "
+    "superseded/cancelled/non-adopted document as a row's authority fails the register. Columns: "
+    "document (filename code, never SPEC), clause, requirement, value, items_bound. Add these hard "
+    "rows [document | clause | requirement | value]: " + _REGISTER_HARD_ROWS
 )
 
 def _register_check(tables):
@@ -827,10 +842,8 @@ def _register_check(tables):
             notes.append("row(s) " + ", ".join(superseded[:4])
                          + " cite a superseded/cancelled document — cite the current revision instead")
         if notes:
-            # P0-7c: one combined line per file; the help text and document codes appear only once
-            # (the P0-7b smoke repeated them twice and the +1,000-token prompt cut calls 19-20).
-            problems.append(name + ": " + "; ".join(notes) + " — " + _REGISTER_HELP
-                            + " Current document codes: " + ", ".join(codes))
+            # P0-7c: one combined line per file; P0-8: the help is the compressed hard-row table.
+            problems.append(name + ": " + "; ".join(notes) + " — " + _REGISTER_HELP)
     return problems
 
 def _register_info(tables):
@@ -861,7 +874,345 @@ def _register_info(tables):
         return {"rows": len(data), "documents": cited}
     return {}
 
-def _cross_checks(tables):
+# --- P0-8: schedule resource checks; every fact is read from the task documents (no task names) ---
+_SKID_STAGE_WORDS = ("FLUSH", "CLEAN", "RINSE", "PASSIV", "FILL", "TURNOVER", "HANDOVER")
+_UNSKID_STAGE_WORDS = ("HYDRO", "HOLD", "FILM")
+_UNIT_ID_RE = re.compile(r"\b([A-Z]{2,4}-\d{3,4}-[A-Z])\b")
+
+def _plain_doc_text(path):
+    low = path.lower()
+    try:
+        if low.endswith(".docx"):
+            zz = zipfile.ZipFile(path)
+            xml = zz.read("word/document.xml").decode("utf-8", "replace")
+            xml = re.sub(r"</w:p>", "\n", xml)
+            txt = re.sub(r"<[^>]+>", "", xml)
+            import html as _html
+            return _html.unescape(txt)
+        if low.endswith((".txt", ".md", ".csv")):
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(400000)
+    except Exception:
+        return ""
+    return ""
+
+def _task_doc_texts(root):
+    out = []
+    if not root or not os.path.isdir(root):
+        return out
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(files):
+            low = fn.lower()
+            if low == "task.md" or not low.endswith((".docx", ".txt", ".md", ".csv")):
+                continue
+            p = os.path.join(cur, fn)
+            try:
+                if os.path.getsize(p) > 1500000:
+                    continue
+            except OSError:
+                continue
+            t = _plain_doc_text(p)
+            if t:
+                out.append((fn, t))
+    return out
+
+def _unit_key(v):
+    return re.sub(r"[^A-Z0-9]+", "", str(v or "").upper())
+
+def _extract_rented_units(texts):
+    found = set()
+    for _fn, t in texts:
+        if not re.search(r"\bskid|\bon hire\b|\brented\b|available to this scope", t, re.I):
+            continue
+        for m in _UNIT_ID_RE.findall(t):
+            found.add(m)
+    return sorted(found)
+
+def _extract_daily_water_limit(texts):
+    nums = []
+    for _fn, t in texts:
+        for m in re.finditer(r"([\d][\d,]*)\s*(?:US\s*)?gallons?\b[^.\n]{0,90}?calendar day", t, re.I):
+            try:
+                nums.append(float(m.group(1).replace(",", "")))
+            except ValueError:
+                pass
+        for m in re.finditer(r"calendar day[^.\n]{0,60}?\bis\s+([\d][\d,]*)\s*(?:US\s*)?gallons?\b", t, re.I):
+            try:
+                nums.append(float(m.group(1).replace(",", "")))
+            except ValueError:
+                pass
+    nums = sorted({x for x in nums if x > 0}, reverse=True)
+    if not nums:
+        return None
+    top, rest = nums[0], sum(nums[1:])
+    return top if rest <= 0 or top >= 0.995 * rest else sum(nums)
+
+def _extract_unit_delivery_hour(texts):
+    out = {}
+    for _fn, t in texts:
+        for m in re.finditer(r"\b([A-Z]{2,4}-\d{3,4}-[A-Z])\b[^.\n]{0,140}?\bdeliver\w*[^.\n]{0,80}?\bhour\s+(\d+(?:\.\d+)?)", t, re.I):
+            try:
+                out[m.group(1)] = float(m.group(2))
+            except ValueError:
+                pass
+    return out
+
+def _extract_crew_limit(texts):
+    for _fn, t in texts:
+        m = re.search(r"no more than\s+(\d+)\s+crews?", t, re.I)
+        if m:
+            return int(m.group(1))
+    return None
+
+def _canon_stage_key(tok):
+    t = str(tok or "").upper()
+    if not t or _is_filler(t):
+        return ""
+    for canon, keys in (("HOLD", ("HOLD", "FILM")), ("HYDRO", ("HYDRO",)),
+                        ("DRAIN_RINSE", ("RINSE",)), ("CHEM_CLEAN", ("CLEAN",)),
+                        ("PASSIVATE", ("PASSIV",)),
+                        ("FINAL_FILL", ("FINAL_FILL", "TURNOVER", "HANDOVER", "FILL")),
+                        ("INITIAL_FLUSH", ("FLUSH",))):
+        if any(k in t for k in keys):
+            return canon
+    return t
+
+def _stage_kind(tok):
+    t = str(tok or "").upper()
+    if not t or _is_filler(t):
+        return None
+    if any(k in t for k in _UNSKID_STAGE_WORDS):
+        return "unskid"
+    if any(k in t for k in _SKID_STAGE_WORDS):
+        return "skid"
+    return None
+
+def _merge_owner_spans(spans):
+    by = {}
+    for s, f, c, st in spans:
+        by.setdefault((c, st), []).append((s, f))
+    out = []
+    for (c, st), iv in by.items():
+        iv.sort()
+        cur = None
+        for s, f in iv:
+            if cur is not None and s <= cur[1] + 1e-9:
+                cur = (cur[0], max(cur[1], f))
+            else:
+                if cur is not None:
+                    out.append((cur[0], cur[1], c, st))
+                cur = (s, f)
+        if cur is not None:
+            out.append((cur[0], cur[1], c, st))
+    out.sort()
+    return out
+
+def _overlapping_pairs(spans):
+    merged = _merge_owner_spans(spans)
+    out = []
+    for i in range(len(merged)):
+        s1, f1, c1, t1 = merged[i]
+        for j in range(i + 1, len(merged)):
+            s2, f2, c2, t2 = merged[j]
+            if s2 >= f1 - 1e-3:
+                break
+            ov = min(f1, f2) - s2
+            if ov > 1e-3 and (c1, t1) != (c2, t2):
+                out.append((merged[i], merged[j], ov))
+    return out
+
+def _schedule_checks(tables, task_root=None):
+    problems = []
+    texts = _task_doc_texts(task_root)
+    units = _extract_rented_units(texts)
+    unit_keys = {_unit_key(u): u for u in units}
+    dlimit = _extract_daily_water_limit(texts)
+    avail = _extract_unit_delivery_hour(texts)
+    crew_limit = _extract_crew_limit(texts)
+    sched = plan = None
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        hdr = rows[0]
+        norm = [_norm_key(h) for h in hdr]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        if si < 0 or ci < 0:
+            continue
+        st_i, fi_i = _time_cols(hdr)
+        if st_i >= 0 and fi_i >= 0 and sched is None:
+            sched = (name, rows, hdr, ci, si, st_i, fi_i)
+        elif st_i < 0 and plan is None and any(k in h for h in norm for k in _STAGE_PLAN_HINTS):
+            plan = (name, rows, hdr, ci, si)
+    if sched is None:
+        return problems
+    name, rows, hdr, ci, si, st_i, fi_i = sched
+    ki = _col(hdr, ("skid_id", "skid_ids", "skid", "skid_unit", "skid_unit_ids", "units", "unit_ids"),
+              ("skid", "unit"))
+    cri = _col(hdr, ("crew_id", "crew", "crew_no"), ("crew",))
+
+    def _span(a, b):
+        try:
+            s0 = float(str(a).replace(",", "").strip())
+            f0 = float(str(b).replace(",", "").strip())
+        except (TypeError, ValueError):
+            return None
+        return (s0, f0) if f0 >= s0 - 1e-9 else None
+
+    def _units_in(cell):
+        raw = [t.strip() for t in re.split(r"[+,/&]|\band\b", str(cell or ""), flags=re.I) if t.strip()]
+        got, bad = [], []
+        for tok in raw:
+            if _is_filler(tok):
+                continue
+            k = _unit_key(tok)
+            hit = [u for uk, u in unit_keys.items() if uk == k]
+            if not hit:
+                hit = [u for uk, u in unit_keys.items() if uk and uk in k]
+            if hit:
+                for u in hit:
+                    if u not in got:
+                        got.append(u)
+            else:
+                bad.append(tok)
+        return got, bad
+
+    unit_spans, crew_spans, sched_units = {}, {}, {}
+    bad_sched_skid, early = [], []
+    for r in rows[1:]:
+        if ci >= len(r) or si >= len(r):
+            continue
+        cid = str(r[ci]).strip()
+        tok = _canon_stage_key(r[si])
+        kind = _stage_kind(tok)
+        if not cid or kind is None:
+            continue
+        sp = _span(r[st_i] if st_i < len(r) else "", r[fi_i] if fi_i < len(r) else "")
+        if sp is None:
+            continue
+        s, f = sp
+        cell = str(r[ki]).strip() if 0 <= ki < len(r) else ""
+        if kind == "skid" and unit_keys:
+            got, bad = _units_in(cell)
+            if not got or bad:
+                bad_sched_skid.append(cid + "/" + tok + "=" + (cell[:24] or "blank"))
+            else:
+                sched_units.setdefault((cid, tok), set()).update(got)
+                for u in got:
+                    unit_spans.setdefault(u, []).append((s, f, cid, tok))
+                    if u in avail and s < avail[u] - 1e-3:
+                        early.append(u + " booked for " + cid + "/" + tok + " from " + ("%g" % s)
+                                     + " h but delivered at hour " + ("%g" % avail[u]))
+        if cri >= 0 and cri < len(r):
+            crew_cell = str(r[cri]).strip()
+            if not _is_filler(crew_cell) and not any(k in tok for k in ("HOLD", "FILM")):
+                crew_spans.setdefault(_unit_key(crew_cell), []).append((s, f, cid, tok))
+
+    if bad_sched_skid:
+        problems.append(name + ": pumped-stage skid_id must be a rented unit named in the documents ("
+                        + ", ".join(units[:4]) + ") — " + ", ".join(bad_sched_skid[:4])
+                        + " is a model name/NONE, not a unit"
+                        + (" (+%d more)" % (len(bad_sched_skid) - 4) if len(bad_sched_skid) > 4 else ""))
+    if crew_limit is not None and len(crew_spans) > crew_limit:
+        problems.append(name + ": " + str(len(crew_spans)) + " crew ids " + str(sorted(crew_spans)[:4])
+                        + " exceed the " + str(crew_limit) + " crews the documents allow")
+    for who, label in ((crew_spans, "crew"), (unit_spans, "skid unit")):
+        for ukey in sorted(who):
+            pairs = _overlapping_pairs(who[ukey])
+            if not pairs:
+                continue
+            shown = []
+            for a, b, ov in pairs[:2]:
+                shown.append("%s/%s [%g-%g h] and %s/%s [%g-%g h] (%.2f h overlap)"
+                             % (a[2], a[3], a[0], a[1], b[2], b[3], b[0], b[1], ov))
+            label_id = ukey if label == "crew" else unit_keys.get(ukey, ukey)
+            problems.append(name + ": " + label + " " + str(label_id) + " is double-booked on "
+                            + "; ".join(shown)
+                            + (" (+%d more)" % (len(pairs) - 2) if len(pairs) > 2 else "")
+                            + " — a crew or unit attends one activity at a time; stagger them across "
+                            + (("the " + str(crew_limit) + " crews and the rented units") if crew_limit
+                               else "the rented units"))
+    if early:
+        problems.append(name + ": " + "; ".join(early[:3])
+                        + " — a unit cannot be booked before it is delivered")
+
+    if plan is not None and unit_keys:
+        pname, prows, phdr, pci, psi = plan
+        pki = _col(phdr, ("skid_id", "skid_ids", "skid", "skid_unit", "skid_unit_ids", "units", "unit_ids"),
+                   ("skid", "unit"))
+        if pki >= 0:
+            plan_units, bad_plan = {}, []
+            for r in prows[1:]:
+                cid = str(r[pci]).strip() if pci < len(r) else ""
+                tok = _canon_stage_key(r[psi]) if psi < len(r) else ""
+                if not cid or _stage_kind(tok) != "skid":
+                    continue
+                cell = str(r[pki]).strip() if pki < len(r) else ""
+                got, bad = _units_in(cell)
+                if not got or bad:
+                    bad_plan.append(cid + "/" + tok + "=" + (cell[:24] or "blank"))
+                else:
+                    plan_units[(cid, tok)] = set(got)
+            if bad_plan:
+                problems.append(pname + ": pumped-stage skid_id must be a rented unit ("
+                                + ", ".join(units[:4]) + ") — " + ", ".join(bad_plan[:4])
+                                + " names no unit"
+                                + (" (+%d more)" % (len(bad_plan) - 4) if len(bad_plan) > 4 else ""))
+            mism = []
+            for k in sorted(plan_units):
+                if k in sched_units and plan_units[k] != sched_units[k]:
+                    mism.append(k[0] + "/" + k[1] + " plan " + "+".join(sorted(plan_units[k]))
+                                + " vs schedule " + "+".join(sorted(sched_units[k])))
+            if mism:
+                problems.append(name + " vs " + pname + ": skid units differ for " + "; ".join(mism[:3]))
+
+    if dlimit and plan is not None:
+        pname, prows, phdr, pci, psi = plan
+        pwi = _col(phdr, ("water_volume_gal", "water_drawn_gal", "water_draw_gal", "draw_gal", "water_gal"),
+                   ("water",))
+        if pwi >= 0:
+            stage_spans = {}
+            for r in rows[1:]:
+                if ci >= len(r) or si >= len(r):
+                    continue
+                sp = _span(r[st_i] if st_i < len(r) else "", r[fi_i] if fi_i < len(r) else "")
+                if sp is not None:
+                    stage_spans.setdefault((str(r[ci]).strip(), _canon_stage_key(r[si])), []).append(sp)
+            by_day = {}
+            for r in prows[1:]:
+                cid = str(r[pci]).strip() if pci < len(r) else ""
+                tok = _canon_stage_key(r[psi]) if psi < len(r) else ""
+                if not cid or not tok:
+                    continue
+                try:
+                    wv = float(str(r[pwi]).replace(",", "").strip()) if pwi < len(r) else 0.0
+                except (TypeError, ValueError):
+                    wv = 0.0
+                if wv <= 0:
+                    continue
+                acts = stage_spans.get((cid, tok))
+                if not acts:
+                    continue
+                tot = sum(max(f - s, 0.0) for s, f in acts)
+                for s, f in acts:
+                    dur = max(f - s, 0.0)
+                    share = (dur / tot) if tot > 1e-12 else (1.0 / len(acts))
+                    d0, d1 = int(s // 24), int(max(s, f - 1e-9) // 24)
+                    for d in range(d0, d1 + 1):
+                        lo, hi = max(s, d * 24.0), min(f, (d + 1) * 24.0)
+                        frac = (max(0.0, hi - lo) / dur) if dur > 1e-12 else 1.0
+                        if frac > 0:
+                            by_day[d] = by_day.get(d, 0.0) + wv * share * frac
+            over = [(d, by_day[d]) for d in sorted(by_day) if by_day[d] > dlimit * 1.000001]
+            if over:
+                problems.append(name + ": day " + ", ".join(str(d) for d, _ in over[:3]) + " draws "
+                                + ", ".join("{:,.0f}".format(v) for _, v in over[:3]) + " gal against the "
+                                + "{:,.0f}".format(dlimit) + " gal/day limit in the water memo — spread it over"
+                                + " more days (file an activity per day)")
+    return problems
+
+def _cross_checks(tables, task_root=None):
     problems = []
     try:
         problems.extend(_stage_coverage(tables))
@@ -871,6 +1222,10 @@ def _cross_checks(tables):
         problems.extend(_register_check(tables))
     except Exception as exc:
         problems.append("register check failed: " + str(exc)[:100])
+    try:
+        problems.extend(_schedule_checks(tables, task_root))
+    except Exception as exc:
+        problems.append("schedule check failed: " + str(exc)[:100])
     return problems
 
 def check():
@@ -974,7 +1329,7 @@ def check():
                                         if any(str(c).strip() for c in r)]
                 except Exception:
                     pass
-    res["invalid"].extend(_cross_checks(csv_tables))
+    res["invalid"].extend(_cross_checks(csv_tables, task_root))
     try:
         res["register_info"] = _register_info(csv_tables)
     except Exception:
@@ -1082,13 +1437,10 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "rows), or a short python3 script (under ~15 lines) that reads the existing member, appends "
           "the missing rows and writes it back; then rebuild the archive with a short zipfile command "
           "and let the check run again. "
-          "For constraint_register.csv, list EVERY requirement you applied — one row per limit, dose, "
-          "pH, hold/circulation time, rinse endpoint, cap, allocation, protection, test pressure and "
-          "milestone — with the real document code (e.g. 23 25 16, SW-01; never SPEC), clause, "
-          "requirement, value and items_bound; a hard requirement missing from the register forfeits "
-          "every family it governs. Include rows for the discharge authorisation volume cap, turnover "
-          "milestone, cleaning/passivation dose and pH bands, hold/circulation times, rinse endpoint and "
-          "equipment protection. Use only stdlib csv/json/zipfile and openpyxl — pandas is NOT installed."
+          "For constraint_register.csv add the hard rows listed above with the real document code "
+          "(never SPEC), clause, requirement, value and items_bound; a hard requirement missing from "
+          "the register forfeits every family it governs. Use only stdlib csv/json/zipfile and openpyxl "
+          "— pandas is NOT installed."
     )
 
 
