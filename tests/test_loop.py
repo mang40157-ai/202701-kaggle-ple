@@ -1424,5 +1424,147 @@ class P09HydroGateTest(unittest.TestCase):
         self.assertNotIn("HYDRO is already accepted", joined)
 
 
+class P09PowerGateTest(unittest.TestCase):
+    """P0-9b: temporary power per tie-in location, all three tables read from the task documents:
+    the xlsx sheet carrying a location column and an available-kW column, the xlsx sheet carrying a
+    circuit column and a tie-in location column, and the vendor pdf's 'connected load N kW' matched
+    to a rented unit by its model name. Concurrent skid kW at a location must fit the available kW."""
+
+    SW01 = ("SW-01 - CONSTRUCTION WATER AVAILABILITY MEMORANDUM\n"
+            "Three flush skids are AVAILABLE to this scope: FS-600-A, FS-600-B and FS-1200-A. "
+            "No unit may serve two circuits at the same time.\n")
+    HDR = "circuit_id,stage,skid_id,skids_parallel,flow_gpm,water_volume_gal\n"
+    SHDR = "activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+
+    @staticmethod
+    def _docx_bytes(text: str) -> bytes:
+        import io
+        import zipfile
+        body = "".join("<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % ln for ln in text.splitlines())
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body>' + body + '</w:body></w:document>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", xml)
+        return buf.getvalue()
+
+    @staticmethod
+    def _xlsx_bytes(rows) -> bytes:
+        import io
+        import zipfile
+
+        def col(n):
+            s = ""
+            while n > 0:
+                n, r = divmod(n - 1, 26)
+                s = chr(65 + r) + s
+            return s
+
+        sheet = []
+        for i, row in enumerate(rows, 1):
+            cells = []
+            for j, val in enumerate(row):
+                ref = col(j + 1) + str(i)
+                if isinstance(val, (int, float)):
+                    cells.append('<c r="%s"><v>%s</v></c>' % (ref, val))
+                else:
+                    v = str(val).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    cells.append('<c r="%s" t="inlineStr"><is><t>%s</t></is></c>' % (ref, v))
+            sheet.append('<row r="%d">%s</row>' % (i, "".join(cells)))
+        sx = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+              '<sheetData>' + "".join(sheet) + '</sheetData></worksheet>')
+        wb = ('<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+              'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+              '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        rels = ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Type="ws" Target="worksheets/sheet1.xml" Id="rId1"/></Relationships>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("xl/workbook.xml", wb)
+            z.writestr("xl/_rels/workbook.xml.rels", rels)
+            z.writestr("xl/worksheets/sheet1.xml", sx)
+        return buf.getvalue()
+
+    @staticmethod
+    def _pdf_bytes(text: str) -> bytes:
+        stream = ("BT /F1 9 Tf (%s) Tj ET" % text).encode("latin-1")
+        head = b"%%PDF-1.3\n1 0 obj\n<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+        return head + stream + b"\nendstream\nendobj\n%%EOF\n"
+
+    def _check(self, files: dict):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "site"))
+            os.makedirs(os.path.join(td, "schedules"))
+            os.makedirs(os.path.join(td, "vendor_data"))
+            with open(os.path.join(td, "site", "SW-01_Memo.docx"), "wb") as fh:
+                fh.write(self._docx_bytes(self.SW01))
+            with open(os.path.join(td, "site", "SW-04_Power_RevB.xlsx"), "wb") as fh:
+                fh.write(self._xlsx_bytes([
+                    ["Tie-in Location", "Temporary Panel", "Available kW for Flush Equipment"],
+                    ["MER-1", "TP-MER-1", 150],
+                    ["ROOF", "TP-ROOF", 45],
+                ]))
+            with open(os.path.join(td, "schedules", "M-603_Tie-In.xlsx"), "wb") as fh:
+                fh.write(self._xlsx_bytes([
+                    ["Tag", "Circuit Designation", "Tie-in Location"],
+                    ["TI-C1-01", "C1", "MER-1"],
+                    ["TI-C7-01", "C7", "ROOF"],
+                ]))
+            with open(os.path.join(td, "vendor_data", "VD-01_FlushSkid_FS-600.pdf"), "wb") as fh:
+                fh.write(self._pdf_bytes("Motor rating, connected load 30 kW at 480 V"))
+            with open(os.path.join(td, "vendor_data", "VD-02_FlushSkid_FS-1200.pdf"), "wb") as fh:
+                fh.write(self._pdf_bytes("Motor rating, connected load 75 kW at 480 V"))
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_location_over_its_available_kw_is_rejected(self):
+        plan = (self.HDR +
+                "C7,CHEM_CLEAN,FS-1200-A,1,50,4000\n"
+                "C1,CHEM_CLEAN,FS-600-A,1,50,30000\n")
+        sched = (self.SHDR +
+                 "A1,C7,CHEM_CLEAN,0,10,FS-1200-A,CREW-1,0\n"
+                 "A2,C1,CHEM_CLEAN,10,20,FS-600-A,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("ROOF draws 75 kW at 5.0 h (C7/CHEM_CLEAN) against the 45 kW available there", joined)
+        self.assertNotIn("MER-1 draws", joined)
+
+    def test_smaller_unit_on_the_same_location_passes(self):
+        plan = (self.HDR +
+                "C7,CHEM_CLEAN,FS-600-A,1,50,4000\n"
+                "C1,CHEM_CLEAN,FS-1200-A,1,50,30000\n")
+        sched = (self.SHDR +
+                 "A1,C7,CHEM_CLEAN,0,10,FS-600-A,CREW-1,0\n"
+                 "A2,C1,CHEM_CLEAN,10,20,FS-1200-A,CREW-2,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertNotIn("draws", joined)
+
+    def test_non_pumped_rows_do_not_count_toward_power(self):
+        plan = (self.HDR +
+                "C7,HYDRO,NONE,0,,0\n"
+                "C7,CHEM_CLEAN,FS-600-A,1,50,4000\n")
+        sched = (self.SHDR +
+                 "A1,C7,HYDRO,0,10,NONE,CREW-1,0\n"
+                 "A2,C7,CHEM_CLEAN,10,20,FS-600-A,CREW-1,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertNotIn("draws", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

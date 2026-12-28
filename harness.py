@@ -497,7 +497,7 @@ def _required_zip_members(instruction: str, zip_paths: list[str]) -> dict[str, l
 
 
 _ZIP_CHECK_TEMPLATE = r'''
-import csv, json, io, os, re, zipfile
+import base64, csv, html, io, json, os, re, zipfile, zlib
 zip_path = __ZIP_PATH__
 members = __MEMBERS__
 task_root = __TASK_ROOT__
@@ -1455,12 +1455,244 @@ def _hydro_checks(tables, task_root):
                         "schedule HYDRO activity >=%g h finishing before CHEM_CLEAN" % (hold_h, want, hold_h))
     return problems
 
+# --- P0-9b: temporary power per tie-in location (SW-04 xlsx, M-603 xlsx, VD-sxx pdf) ----------
+def _xlsx_sheets(path):
+    """[(sheet_name, rows)] from a simple .xlsx using only the stdlib (shared or inline strings)."""
+    try:
+        zz = zipfile.ZipFile(path)
+        names = zz.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            sx = zz.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+            for si in re.findall(r"<si>(.*?)</si>", sx, re.S):
+                shared.append(html.unescape(re.sub(r"<[^>]+>", "", si)))
+        wb = zz.read("xl/workbook.xml").decode("utf-8", "replace")
+        rels = zz.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+    except Exception:
+        return []
+    relmap = {}
+    for tag in re.findall(r"<Relationship\b[^>]*>", rels):
+        im = re.search(r'Id="([^"]+)"', tag)
+        tm = re.search(r'Target="([^"]+)"', tag)
+        if im and tm:
+            relmap[im.group(1)] = tm.group(1)
+    sheets = re.findall(r'<sheet\b[^>]*?name="([^"]+)"[^>]*?r:id="([^"]+)"', wb)
+    out = []
+    for sname, rid in sheets:
+        tgt = relmap.get(rid, "").lstrip("/")
+        cand = [c for c in (tgt, "xl/" + tgt, "xl/worksheets/" + os.path.basename(tgt)) if c in names]
+        if not cand:
+            continue
+        try:
+            sx = zz.read(cand[0]).decode("utf-8", "replace")
+        except Exception:
+            continue
+        rows = []
+        for rm in re.finditer(r"<row\b[^>]*>(.*?)</row>", sx, re.S):
+            cells = {}
+            for cm in re.finditer(r'<c\b[^>]*?r="([A-Z]+\d+)"([^>]*?)(?:/>|>(.*?)</c>)', rm.group(1), re.S):
+                col = 0
+                for ch in re.match(r"[A-Z]+", cm.group(1)).group(0):
+                    col = col * 26 + (ord(ch) - 64)
+                attrs, body = cm.group(2) or "", cm.group(3) or ""
+                vm = re.search(r"<v>(.*?)</v>", body, re.S)
+                tm2 = re.search(r"<t[^>]*>(.*?)</t>", body, re.S)
+                val = ""
+                if 't="s"' in attrs and vm:
+                    try:
+                        val = shared[int(vm.group(1))]
+                    except Exception:
+                        val = vm.group(1)
+                elif tm2:
+                    val = html.unescape(tm2.group(1))
+                elif vm:
+                    val = html.unescape(vm.group(1))
+                cells[col - 1] = val.strip()
+            if cells:
+                rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+        out.append((sname, rows))
+    return out
+
+def _pdf_small_text(path):
+    """Text runs of a small vendor PDF (ReportLab ASCII85+Flate or plain stream)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(400000)
+    except Exception:
+        return ""
+    lines = []
+    for m in re.finditer(rb"stream\r?\n", data):
+        st = m.end()
+        en = data.find(b"endstream", st)
+        if en < 0:
+            continue
+        raw = data[st:en].strip()
+        dec = None
+        try:
+            r = raw[:-2] if raw.endswith(b"~>") else raw
+            dec = zlib.decompress(base64.a85decode(r))
+        except Exception:
+            try:
+                dec = zlib.decompress(raw)
+            except Exception:
+                dec = raw
+        try:
+            t = dec.decode("latin-1")
+        except Exception:
+            continue
+        for tm in re.finditer(r"\(((?:\\.|[^\\()])*)\)\s*Tj", t):
+            seg = tm.group(1).replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\")
+            if seg.strip():
+                lines.append(seg)
+    return "\n".join(lines)
+
+def _power_check(tables, task_root, texts):
+    """P0-9b: the kW available at a tie-in location (xlsx sheet whose header carries both a location
+    and an available-kW column), the circuit -> tie-in location sheet (xlsx with a circuit column),
+    and each rented unit's connected load (vendor pdf: 'connected load N kW', named by model) are
+    read from the task documents. Concurrent skid load at a location must fit the available kW."""
+    problems = []
+    if not task_root or not os.path.isdir(task_root):
+        return problems
+    loc_kw, circ_loc, pdf_texts = {}, {}, []
+    for cur, dirs, fns in os.walk(task_root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(fns):
+            p = os.path.join(cur, fn)
+            low = fn.lower()
+            if low.endswith(".xlsx"):
+                for _sn, rows in _xlsx_sheets(p):
+                    for hr in range(min(6, len(rows))):
+                        hdr = [str(c).strip().lower() for c in rows[hr]]
+                        li = next((i for i, h in enumerate(hdr) if "location" in h), -1)
+                        ki = next((i for i, h in enumerate(hdr)
+                                   if "kw" in h and ("available" in h or "flush" in h or "limit" in h)), -1)
+                        cj = -1
+                        for i, h in enumerate(hdr):
+                            if "circuit" in h:
+                                vals = [str(r[i]).strip() for r in rows[hr + 1:] if i < len(r)]
+                                if vals and sum(1 for v in vals if re.fullmatch(r"C\d+", v)) * 2 >= len(vals):
+                                    cj = i
+                                    break
+                        if li >= 0 and ki >= 0:
+                            for r in rows[hr + 1:]:
+                                if li < len(r) and ki < len(r):
+                                    loc = str(r[li]).strip()
+                                    try:
+                                        kw = float(str(r[ki]).replace(",", ""))
+                                    except ValueError:
+                                        continue
+                                    if loc and kw > 0:
+                                        loc_kw[loc] = kw
+                        if li >= 0 and cj >= 0:
+                            for r in rows[hr + 1:]:
+                                if li < len(r) and cj < len(r):
+                                    cid, loc = str(r[cj]).strip(), str(r[li]).strip()
+                                    if re.fullmatch(r"C\d+", cid) and loc:
+                                        circ_loc[cid] = loc
+            elif low.endswith(".pdf"):
+                try:
+                    if os.path.getsize(p) <= 400000:
+                        pdf_texts.append((fn, _pdf_small_text(p)))
+                except OSError:
+                    pass
+    if not loc_kw or not circ_loc:
+        return problems
+    units = _extract_rented_units(texts)
+    unit_kw = {}
+    for u in units:
+        base = re.sub(r"-[A-Z]$", "", u).replace("-", "").upper()
+        for fn, txt in pdf_texts:
+            if base and base in fn.replace("-", "").upper():
+                m = re.search(r"connected load\s+([\d.]+)\s*kW", txt, re.I)
+                if m:
+                    unit_kw[u] = float(m.group(1))
+                    break
+    if not unit_kw:
+        return problems
+    try:
+        res["power_extract"] = {"loc_kw": loc_kw, "circuits_mapped": len(circ_loc), "unit_kw": unit_kw}
+    except Exception:
+        pass
+    sched = None
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        hdr = rows[0]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        st_i, fi_i = _time_cols(hdr)
+        if si >= 0 and ci >= 0 and st_i >= 0 and fi_i >= 0:
+            sched = (name, rows, hdr, ci, si, st_i, fi_i)
+            break
+    if sched is None:
+        return problems
+    sname, srows, shdr, sci, ssi, sst, sfi = sched
+    ki = _col(shdr, ("skid_id", "skid_ids", "skid", "skid_unit", "skid_unit_ids", "units", "unit_ids"),
+              ("skid", "unit"))
+    if ki < 0:
+        return problems
+    unit_keys = {_unit_key(u): u for u in units}
+    ev = []
+    for r in srows[1:]:
+        if sci >= len(r) or ssi >= len(r) or sst >= len(r) or sfi >= len(r):
+            continue
+        cid = str(r[sci]).strip()
+        tok = _canon_stage_key(r[ssi])
+        if _stage_kind(tok) != "skid":
+            continue
+        loc = circ_loc.get(cid)
+        if not loc or loc not in loc_kw:
+            continue
+        try:
+            s0 = float(str(r[sst]).replace(",", "").strip())
+            f0 = float(str(r[sfi]).replace(",", "").strip())
+        except (TypeError, ValueError):
+            continue
+        cell = str(r[ki]).strip() if ki < len(r) else ""
+        raw = [x.strip() for x in re.split(r"[+,/&]|\band\b", cell, flags=re.I) if x.strip()]
+        got = []
+        for t in raw:
+            k = _unit_key(t)
+            hit = [u for uk, u in unit_keys.items() if uk == k] or \
+                  [u for uk, u in unit_keys.items() if uk and uk in k]
+            for u in hit:
+                if u in unit_kw and u not in got:
+                    got.append(u)
+        if got:
+            ev.append((loc, s0, f0, sum(unit_kw[u] for u in got), cid + "/" + tok))
+    if not ev:
+        return problems
+    pts = sorted({x for e in ev for x in (e[1], e[2])})
+    over = {}
+    for i in range(len(pts) - 1):
+        t = 0.5 * (pts[i] + pts[i + 1])
+        byloc = {}
+        for e in ev:
+            if e[1] <= t <= e[2]:
+                byloc.setdefault(e[0], []).append(e)
+        for loc, es in byloc.items():
+            kw = sum(e[3] for e in es)
+            avail = loc_kw.get(loc, 0.0)
+            if kw > avail + 1e-9 and loc not in over:
+                over[loc] = (kw, avail, t, ", ".join(e[4] for e in es[:2]))
+    if over:
+        parts = ["%s draws %.0f kW at %.1f h (%s) against the %.0f kW available there"
+                 % (loc, kw, t, det, avail) for loc, (kw, avail, t, det) in list(over.items())[:2]]
+        problems.append(sname + ": " + "; ".join(parts)
+                        + " — use a lower-kW unit there or move the activity (location kW table)")
+    return problems
+
 def _cross_checks(tables, task_root=None):
     problems = []
     try:
         problems.extend(_hydro_checks(tables, task_root))
     except Exception as exc:
         problems.append("hydro check failed: " + str(exc)[:100])
+    try:
+        problems.extend(_power_check(tables, task_root, _task_doc_texts(task_root)))
+    except Exception as exc:
+        problems.append("power check failed: " + str(exc)[:100])
     try:
         problems.extend(_stage_coverage(tables))
     except Exception as exc:
@@ -1643,6 +1875,9 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
         ex = payload.get("hydro_extract")
         if isinstance(ex, dict):
             await session.log("P0-9 extract: " + json.dumps(ex, ensure_ascii=False)[:200])
+        pex = payload.get("power_extract")
+        if isinstance(pex, dict):
+            await session.log("P0-9b power extract: " + json.dumps(pex, ensure_ascii=False)[:200])
         for name in payload.get("missing", []):
             problems.append(f"{name} missing from {posixpath.basename(path)}")
         for item in payload.get("invalid", []):
