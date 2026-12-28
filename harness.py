@@ -1086,7 +1086,9 @@ def _zip_fix_prompt(problems: list[str], model_calls: int) -> str:
           "pH, hold/circulation time, rinse endpoint, cap, allocation, protection, test pressure and "
           "milestone — with the real document code (e.g. 23 25 16, SW-01; never SPEC), clause, "
           "requirement, value and items_bound; a hard requirement missing from the register forfeits "
-          "every family it governs."
+          "every family it governs. Include rows for the discharge authorisation volume cap, turnover "
+          "milestone, cleaning/passivation dose and pH bands, hold/circulation times, rinse endpoint and "
+          "equipment protection. Use only stdlib csv/json/zipfile and openpyxl — pandas is NOT installed."
     )
 
 
@@ -1103,8 +1105,10 @@ def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> st
                    "missing from it makes every family it governs count as not passed. Add one row for "
                    "every requirement you applied — limits, doses, pH bands, hold/circulation times, rinse "
                    "endpoint, discharge cap, daily water allocation, protection, test pressure and milestone "
-                   "— with the real document code from its filename, clause/section/table number, "
-                   "requirement, value used and items_bound.")
+                   "— especially the discharge authorisation volume cap and the turnover milestone if not yet "
+                   "listed — with the real document code from its filename, clause/section/table number, "
+                   "requirement, value used and items_bound (stdlib csv/json/zipfile or openpyxl; pandas is "
+                   "NOT installed).")
     return (
         "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the submission "
         "archive, opens, and holds data rows. The grader still checks the engineering values inside "
