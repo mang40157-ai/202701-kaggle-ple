@@ -1565,6 +1565,160 @@ class P09PowerGateTest(unittest.TestCase):
         joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
         self.assertNotIn("draws", joined)
 
+    def test_over_kw_message_lists_every_offending_stage_at_the_location(self):
+        # P0-10: 9b showed only the first over-instant (C7/PASSIVATE at 71 h) and the model fixed
+        # that stage alone, leaving the other ROOF stages on FS-1200-A. Every event must be named.
+        plan = (self.HDR +
+                "C7,CHEM_CLEAN,FS-1200-A,1,50,4000\n"
+                "C7,PASSIVATE,FS-1200-A,1,50,4000\n")
+        sched = (self.SHDR +
+                 "A1,C7,CHEM_CLEAN,0,10,FS-1200-A,CREW-1,0\n"
+                 "A2,C7,PASSIVATE,10,20,FS-1200-A,CREW-1,0\n")
+        joined = " | ".join(self._check({"flush_plan.csv": plan, "schedule.csv": sched})["invalid"])
+        self.assertIn("ROOF draws 75 kW at 5.0 h (C7/CHEM_CLEAN) against the 45 kW available there", joined)
+        self.assertIn("every ROOF event over 45 kW", joined)
+        self.assertIn("C7/CHEM_CLEAN uses FS-1200-A (75 kW)", joined)
+        self.assertIn("C7/PASSIVATE uses FS-1200-A (75 kW)", joined)
+
+
+class P10DurationGateTest(unittest.TestCase):
+    """P0-10: occupied-hours gate (23 25 16 cl.3.10 b). Each stage's scheduled span must cover
+    n x V_f / (q x 60) plus the periods read from the documents: cleaning circulation 'circulate
+    for 24 hours' (UFC 3-230-13 5-7.3.2.2(b)), post-fill recirculation 'circulate for 30
+    minutes' (5-7.3.2.2(d)) and Table 5-14 'Film Formation ... 14-21 days' for a declared HOLD."""
+
+    SPEC = ("SECTION 23 21 16 - HYDRONIC PIPING\n"
+            "3.3 HYDROSTATIC TESTING\n"
+            "Test each circuit hydrostatically at 1.5 times the system operating pressure of 85 psig, "
+            "and in no case less than 125 psig, held for not less than 120 minutes.\n")
+    UFC_TEXT = ("(5-7.3.2.2 Pre-operational Cleaning Procedure.) Tj "
+                "(b. Dose and circulatfor 24 hours a sufficient amount of a cleaning formula.) Tj "
+                "(d. Fill the system with makeup water and circulate for 30 minutes.) Tj "
+                "(Table 5-14 Film Formation Polyphosphate 40-60 ppm 6.5-7.9 14-21 days) Tj")
+    HDR = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,duration_h,circuit_volume_gal,"
+           "system_volume_gal,passes,turnover_method\n")
+    SHDR = "activity_id,circuit_id,stage,start_h,finish_h,skid_id,crew_id,water_draw_gal\n"
+
+    @staticmethod
+    def _docx_bytes(text: str) -> bytes:
+        import io
+        import zipfile
+        body = "".join("<w:p><w:r><w:t>%s</w:t></w:r></w:p>" % ln for ln in text.splitlines())
+        xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+               '<w:body>' + body + '</w:body></w:document>')
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", xml)
+        return buf.getvalue()
+
+    @staticmethod
+    def _big_text_pdf(text: str) -> bytes:
+        """A >400 kB PDF with one Flate stream whose Tj strings carry the text (standards shape)."""
+        import zlib
+        stream = zlib.compress(("BT %s ET" % text).encode("latin-1"))
+        pad = b"%" + b" " * 420000 + b"\n"
+        return (b"%PDF-1.4\n" + pad + b"1 0 obj\n<< /Length " + str(len(stream)).encode()
+                + b" >>\nstream\n" + stream + b"\nendstream\nendobj\n%%EOF\n")
+
+    def _check(self, files: dict, ufc=True):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "specs"))
+            os.makedirs(os.path.join(td, "standards"))
+            with open(os.path.join(td, "specs", "23_21_16_Hydronic_Piping_Rev3.docx"), "wb") as fh:
+                fh.write(self._docx_bytes(self.SPEC))
+            if ufc:
+                with open(os.path.join(td, "standards",
+                                       "UFC_3-230-13_Industrial_Water_Treatment_2023.pdf"), "wb") as fh:
+                    fh.write(self._big_text_pdf(self.UFC_TEXT))
+                with open(os.path.join(td, "standards",
+                                       "UFC_3-240-13FN_Industrial_Water_Treatment_2005_CANCELLED.pdf"),
+                          "wb") as fh:
+                    fh.write(self._big_text_pdf("(circulate for 48 hours) Tj (Film Formation 30-60 days) Tj"))
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def _plan(self, vf1="30000", vf2="6000", hold=False, cl_vol=None):
+        rows = [
+            "C1,INITIAL_FLUSH,FS-600-A,1,50,8,%s,%s,1,RETAIN_AND_TOP_UP" % (vf1, vf1),
+            "C1,CHEM_CLEAN,FS-600-A,1,50,8,%s,%s,1,RETAIN_AND_TOP_UP" % (vf1, vf1),
+            "C2,INITIAL_FLUSH,FS-600-B,1,50,8,%s,%s,1,RETAIN_AND_TOP_UP" % (vf2, vf2),
+            "C2,CHEM_CLEAN,FS-600-B,1,50,8,%s,%s,1,RETAIN_AND_TOP_UP" % (vf2, vf2),
+        ]
+        if hold:
+            rows.append("C2,HOLD,NONE,0,,8,%s,%s,1,RETAIN_AND_TOP_UP" % (vf2, vf2))
+        return self.HDR + "\n".join(rows) + "\n"
+
+    def _sched(self, c1_flush=(0, 16), c1_clean=(16, 40), c2_flush=(40, 48), c2_clean=(48, 72),
+               c2_hold=(72, 408)):
+        rows = [
+            "A1,C1,INITIAL_FLUSH,%g,%g,FS-600-A,CREW-1,0" % c1_flush,
+            "A2,C1,CHEM_CLEAN,%g,%g,FS-600-A,CREW-1,0" % c1_clean,
+            "A3,C2,INITIAL_FLUSH,%g,%g,FS-600-B,CREW-2,0" % c2_flush,
+            "A4,C2,CHEM_CLEAN,%g,%g,FS-600-B,CREW-2,0" % c2_clean,
+        ]
+        if c2_hold:
+            rows.append("A5,C2,HOLD,%g,%g,NONE,CREW-2,0" % c2_hold)
+        return self.SHDR + "\n".join(rows) + "\n"
+
+    def test_short_initial_flush_and_clean_span_are_flagged(self):
+        short = self._sched(c1_flush=(0, 8), c1_clean=(8, 16), c2_hold=None)
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": short})["invalid"])
+        self.assertIn("C1: INITIAL_FLUSH 8.00<10.00 h", joined)
+        self.assertIn("CHEM_CLEAN schedule span 8.00 h < the 24.00 h", joined)
+        self.assertIn("UFC 3-230-13 5-7.3.2.2(b)", joined)
+
+    def test_spans_that_cover_the_required_occupied_hours_pass(self):
+        ok = self._sched(c1_flush=(0, 12), c1_clean=(12, 36), c2_flush=(36, 44), c2_clean=(44, 68),
+                         c2_hold=None)
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": ok})["invalid"])
+        self.assertNotIn("CHEM_CLEAN schedule span", joined)
+        self.assertNotIn("stage spans fall short", joined)
+
+    def test_declared_hold_shorter_than_the_film_period_is_flagged(self):
+        s = self._sched(c2_hold=(72, 80))
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(hold=True), "schedule.csv": s})["invalid"])
+        self.assertIn("HOLD span 8.00 h < the 336 h film-formation hold", joined)
+        self.assertIn("Table 5-14", joined)
+
+    def test_no_hold_row_means_no_hold_requirement(self):
+        s = self._sched(c1_flush=(0, 12), c1_clean=(12, 36), c2_flush=(36, 44), c2_clean=(44, 68),
+                        c2_hold=None)
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(hold=False), "schedule.csv": s})["invalid"])
+        self.assertNotIn("HOLD span", joined)
+
+    def test_one_volume_for_every_circuit_is_flagged(self):
+        s = self._sched(c1_flush=(0, 12), c1_clean=(12, 36), c2_flush=(36, 44), c2_clean=(44, 68),
+                        c2_hold=None)
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(vf1="30000", vf2="30000"),
+                                           "schedule.csv": s})["invalid"])
+        self.assertIn("circuit_volume_gal is 30000.00 on every circuit", joined)
+
+    def test_cancelled_standard_is_not_used_for_the_periods(self):
+        # the cancelled 2005 UFC says 48 h / 30-60 days; the current edition's 24 h / 14 days must win
+        s = self._sched(c1_flush=(0, 12), c1_clean=(12, 36), c2_flush=(36, 44), c2_clean=(44, 68),
+                        c2_hold=(72, 408))
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(hold=True), "schedule.csv": s},
+                                           ufc=True)["invalid"])
+        self.assertNotIn("48.00 h", joined)
+        self.assertNotIn("HOLD span", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

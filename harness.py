@@ -1660,11 +1660,15 @@ def _power_check(tables, task_root, texts):
                 if u in unit_kw and u not in got:
                     got.append(u)
         if got:
-            ev.append((loc, s0, f0, sum(unit_kw[u] for u in got), cid + "/" + tok))
+            ev.append((loc, s0, f0, sum(unit_kw[u] for u in got), cid + "/" + tok, "+".join(got)))
     if not ev:
         return problems
     pts = sorted({x for e in ev for x in (e[1], e[2])})
     over = {}
+    # P0-10: 9b showed only the FIRST over-instant (C7/PASSIVATE at 71 h); the model switched that
+    # one stage to FS-600-A and left C7/DRAIN_RINSE and C7/FINAL_FILL on FS-1200-A (75 kW). Name
+    # every over-kW event at the location so one fix clears them all.
+    every = {}
     for i in range(len(pts) - 1):
         t = 0.5 * (pts[i] + pts[i + 1])
         byloc = {}
@@ -1674,25 +1678,307 @@ def _power_check(tables, task_root, texts):
         for loc, es in byloc.items():
             kw = sum(e[3] for e in es)
             avail = loc_kw.get(loc, 0.0)
-            if kw > avail + 1e-9 and loc not in over:
-                over[loc] = (kw, avail, t, ", ".join(e[4] for e in es[:2]))
+            if kw > avail + 1e-9:
+                if loc not in over:
+                    over[loc] = (kw, avail, t, ", ".join(e[4] for e in es[:2]))
+                tally = every.setdefault(loc, {})
+                for e in es:
+                    tally[(e[4], e[5])] = max(tally.get((e[4], e[5]), 0.0), e[3])
     if over:
-        parts = ["%s draws %.0f kW at %.1f h (%s) against the %.0f kW available there"
-                 % (loc, kw, t, det, avail) for loc, (kw, avail, t, det) in list(over.items())[:2]]
+        parts = []
+        for loc, (kw, avail, t, det) in list(over.items())[:2]:
+            head = ("%s draws %.0f kW at %.1f h (%s) against the %.0f kW available there"
+                    % (loc, kw, t, det, avail))
+            tally = sorted(every.get(loc, {}).items(), key=lambda kv: (-kv[1], kv[0]))
+            if len(tally) > 1:
+                head += "; every %s event over %.0f kW: %s" % (
+                    loc, avail, ", ".join("%s uses %s (%.0f kW)" % (k[0], k[1], v) for k, v in tally[:8]))
+            parts.append(head)
         problems.append(sname + ": " + "; ".join(parts)
                         + " — use a lower-kW unit there or move the activity (location kW table)")
     return problems
 
+# --- P0-10: occupied-hours (duration) gate — 23 25 16 cl.3.10 b ------------------------------
+def _pdf_literal_texts(path, max_bytes=12000000):
+    """Literal text runs of a PDF (stdlib: zlib + (...) inside Tj/TJ). The governing standard is a
+    5-6 MB PDF; an alternatives regex backtracks for minutes on it, this scan takes ~0.1 s."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            return ""
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    lit = re.compile(rb"\(([^()\\]*)\)")
+    out = []
+    for m in re.finditer(rb"stream\r?\n", data):
+        st = m.end()
+        en = data.find(b"endstream", st)
+        if en < 0:
+            continue
+        raw = data[st:en]
+        dec = None
+        try:
+            dec = zlib.decompress(raw)
+        except Exception:
+            if b"Tj" in raw or b"TJ" in raw:
+                dec = raw
+        if not dec or (b"Tj" not in dec and b"TJ" not in dec):
+            continue
+        out.append(b"".join(lit.findall(dec)))
+    return b"\n".join(out).decode("latin-1")
+
+def _period_rules(task_root, texts):
+    """Minimum occupied periods read from the task documents (no task constants):
+    hold_h   hydrostatic hold, 'held for not less than N minutes' (23 21 16 cl.3.3 via _hydro_spec)
+    clean_h  cleaning circulation, 'circulate for N hours' (UFC 3-230-13 5-7.3.2.2(b))
+    recirc_m post-fill recirculation, 'circulate for N minutes' (UFC 3-230-13 5-7.3.2.2(d))
+    film_d   film-formation hold, Table 5-14 'Film Formation ... A-B days' (the lower figure)
+    """
+    rules = {}
+    spec = _hydro_spec(texts)
+    if spec is not None:
+        rules["hold_h"] = spec[1]
+    if task_root and os.path.isdir(task_root):
+        for cur, dirs, fns in os.walk(task_root):
+            dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+            for fn in sorted(fns):
+                if not fn.lower().endswith(".pdf") or _SUPERSEDED_RE.search(fn):
+                    continue
+                p = os.path.join(cur, fn)
+                try:
+                    if os.path.getsize(p) < 400000:
+                        continue          # small vendor sheets use the reader above
+                except OSError:
+                    continue
+                t = _pdf_literal_texts(p)
+                if not t:
+                    continue
+                for m in re.finditer(r"circulat\w*\s*for\s+(\d+(?:\.\d+)?)\s*hours?", t, re.I):
+                    rules["clean_h"] = max(rules.get("clean_h", 0.0), float(m.group(1)))
+                for m in re.finditer(r"circulat\w*\s*for\s+(\d+(?:\.\d+)?)\s*minutes?", t, re.I):
+                    rules["recirc_m"] = max(rules.get("recirc_m", 0.0), float(m.group(1)))
+                for fm in re.finditer(r"Film Formation", t):
+                    seg = t[fm.end():fm.end() + 400]
+                    dm = re.search(r"(\d+)\s*(?:-|\u2013|to)\s*(\d+)\s*days", seg, re.I)
+                    if dm:
+                        lo = float(min(int(dm.group(1)), int(dm.group(2))))
+                        rules["film_d"] = min(rules["film_d"], lo) if "film_d" in rules else lo
+    return rules or None
+
+def _duration_checks(tables, task_root):
+    """P0-10: 23 25 16 cl.3.10 b — a stage lasts as long as its activities OCCUPY. Each stage's
+    scheduled span must cover the hours its own declared flow needs (n x V / (q x 60)) plus the
+    periods the documents require (clean 24 h, recirc 30 min, film hold 14 d, hydro hold). Volumes,
+    flow and passes are the plan's declared figures; the periods come from _period_rules."""
+    problems = []
+    if not task_root or not os.path.isdir(task_root):
+        return problems
+    rules = _period_rules(task_root, _task_doc_texts(task_root))
+    if not rules:
+        return problems
+    plan = sched = None
+    for name, rows in tables.items():
+        if len(rows) < 2:
+            continue
+        hdr = rows[0]
+        norm = [_norm_key(h) for h in hdr]
+        si = _col(hdr, ("stage", "stage_token", "phase"), ("_stage",))
+        ci = _col(hdr, ("circuit_id", "circuit", "circuit_no", "circuit_name", "loop_id"), ("circuit",))
+        if si < 0 or ci < 0:
+            continue
+        st_i, fi_i = _time_cols(hdr)
+        if st_i >= 0 and fi_i >= 0 and sched is None:
+            sched = (name, rows, hdr, ci, si, st_i, fi_i)
+        elif st_i < 0 and plan is None and any(k in norm for k in _STAGE_PLAN_HINTS):
+            plan = (name, rows, hdr, ci, si)
+    if plan is None or sched is None:
+        return problems
+    pname, prows, phdr, pci, psi = plan
+    di = _col(phdr, ("duration_h", "duration", "dur_h", "duration_hr"), ())
+    qi = _col(phdr, ("flow_gpm", "flow"), ("flow_gpm",))
+    vi = _col(phdr, ("circuit_volume_gal", "flush_volume_gal"), ("circuit_volume",))
+    wi = _col(phdr, ("system_volume_gal",), ("system_volume",))
+    pi_ = _col(phdr, ("passes", "displacements"), ("passes",))
+    ti = _col(phdr, ("turnover_method", "final_fill_method", "turnover", "fill_method"), ("turnover",))
+    ri_ = _col(phdr, ("discharge_route", "route"), ("discharge_route",))
+    dri = _col(phdr, ("discharge_volume_gal",), ("discharge_volume",))
+
+    def _n(row, i):
+        if row is None or i < 0 or i >= len(row):
+            return None
+        s = str(row[i]).replace(",", "").strip()
+        if not s or _is_filler(s):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    plan_rows, vf, vs, to = {}, {}, {}, {}
+    for r in prows[1:]:
+        if pci >= len(r) or psi >= len(r):
+            continue
+        cid = str(r[pci]).strip()
+        if not cid or _is_filler(cid):
+            continue
+        stage = _canon_stage_key(r[psi])
+        if not stage or _is_filler(stage):
+            continue
+        if stage == "HYDRO":
+            d = _n(r, di)
+            if d is None or abs(d) <= 1e-9:
+                continue          # a test not performed — the grader drops the row the same way
+        plan_rows.setdefault(cid, {})[stage] = r
+        v = _n(r, vi)
+        if v is not None and cid not in vf:
+            vf[cid] = v
+        w = _n(r, wi)
+        if w is not None and cid not in vs:
+            vs[cid] = w
+        tv = str(r[ti]).strip() if 0 <= ti < len(r) else ""
+        if tv and not _is_filler(tv):
+            to[cid] = tv
+    if not plan_rows:
+        return problems
+    for cid in plan_rows:
+        m = to.get(cid, "")
+        if not m:
+            ff = plan_rows[cid].get("FINAL_FILL") or {}
+            dvol = _n(ff, dri)
+            route = str(ff[ri_]).upper() if 0 <= ri_ < len(ff) else ""
+            m = ("RETAIN_AND_TOP_UP" if (dvol is not None and dvol <= 1.0) or "RETAIN" in route
+                 or "NO DISCHARGE" in route else "DRAIN_AND_REFILL")
+        tt = re.sub(r"[^A-Z]+", "", str(m).upper())
+        to[cid] = ("RETAIN_AND_TOP_UP"
+                   if any(w in tt for w in ("RETAIN", "TOP", "KEEP", "NODRAIN", "NOTDRAIN",
+                                            "MAINTAIN", "LEAVEFULL", "HOLDCHARGE", "CARRYOVER"))
+                   else "DRAIN_AND_REFILL")
+    sn, srows, shdr, sci, ssi, sst, sfi = sched
+    spans = {}
+    for r in srows[1:]:
+        if sci >= len(r) or ssi >= len(r) or sst >= len(r) or sfi >= len(r):
+            continue
+        cid = str(r[sci]).strip()
+        stage = _canon_stage_key(r[ssi])
+        if not cid or not stage:
+            continue
+        a, b = _n(r, sst), _n(r, sfi)
+        if a is None or b is None or b < a - 1e-9:
+            continue
+        iv = spans.setdefault((cid, stage), [a, b, []])
+        iv[0] = min(iv[0], a)
+        iv[1] = max(iv[1], b)
+        iv[2].append((a, b))
+
+    def _occ(ivs):
+        ivs = sorted(ivs)
+        tot, cs, ce = 0.0, None, None
+        for a, b in ivs:
+            if ce is None or a > ce + 1e-9:
+                if ce is not None:
+                    tot += ce - cs
+                cs, ce = a, b
+            else:
+                ce = max(ce, b)
+        if ce is not None:
+            tot += ce - cs
+        return tot
+
+    recirc_h = rules.get("recirc_m", 0.0) / 60.0
+    clean_h = rules.get("clean_h", 0.0)
+    film_h = rules.get("film_d", 0.0) * 24.0
+    hold_h = rules.get("hold_h", 0.0)
+    short, detail = {}, []
+    for cid in sorted(plan_rows):
+        Vf, Vs = vf.get(cid), vs.get(cid)
+        st = plan_rows[cid]
+        n_f = _n(st.get("INITIAL_FLUSH"), pi_) or 0.0
+        n_r = _n(st.get("DRAIN_RINSE"), pi_) or 0.0
+        per = []
+        for stage, row in st.items():
+            iv = spans.get((cid, stage))
+            if iv is None:
+                continue                      # no activity: _stage_coverage reports it
+            span, occ = iv[1] - iv[0], _occ(iv[2])
+            q = _n(row, qi)
+            need = None
+            if stage == "HYDRO":
+                need = hold_h if hold_h > 0 else None
+            elif stage == "HOLD":
+                need = film_h if film_h > 0 else None
+            elif q and q > 0 and Vf is not None:
+                t = Vf / (q * 60.0)
+                if stage == "INITIAL_FLUSH":
+                    need = n_f * t
+                elif stage == "CHEM_CLEAN":
+                    need = max(clean_h, t)
+                elif stage == "DRAIN_RINSE":
+                    need = n_r * t
+                elif stage == "PASSIVATE":
+                    need = t + recirc_h
+                elif stage == "FINAL_FILL":
+                    if to.get(cid) == "RETAIN_AND_TOP_UP":
+                        fill = (Vs - Vf) if Vs is not None else 0.0
+                    else:
+                        fill = Vs if Vs is not None else Vf
+                    need = max(fill, 0.0) / (q * 60.0) + recirc_h
+            if need is None or need <= 1e-9:
+                continue
+            tol = min(max(0.25, 0.02 * need), 0.10 * need)
+            if span < need - tol or occ < need - tol:
+                short.setdefault(stage, []).append((cid, need, span, occ))
+                if stage != "CHEM_CLEAN" and stage != "HOLD" and stage != "HYDRO":
+                    per.append("%s %.2f<%.2f h" % (stage, span, need))
+        if per:
+            detail.append(cid + ": " + ", ".join(per))
+    try:
+        res["duration_extract"] = {"rules": rules, "short": sum(len(v) for v in short.values())}
+    except Exception:
+        pass
+    if short.get("HYDRO"):
+        cids = [x[0] for x in short["HYDRO"]]
+        problems.append(pname + ": HYDRO schedule span < the %.2f h hold on %s — a tested circuit needs a "
+                        "HYDRO activity >= %.2f h (23 21 16 3.3)" % (hold_h, ", ".join(cids[:8]), hold_h))
+    if short.get("CHEM_CLEAN"):
+        ex = short["CHEM_CLEAN"][0]
+        problems.append(pname + ": CHEM_CLEAN schedule span %.2f h < the %.2f h the cleaning circulation needs "
+                        "(circulate for %.0f hours, UFC 3-230-13 5-7.3.2.2(b); 23 25 16 3.4) on %s — "
+                        "extend the CHEM_CLEAN start_h..finish_h to cover %.2f h (idle gaps do not count)"
+                        % (ex[2], ex[1], clean_h, ", ".join(x[0] for x in short["CHEM_CLEAN"][:8]), clean_h))
+    if short.get("HOLD"):
+        ex = short["HOLD"][0]
+        problems.append(pname + ": HOLD span %.2f h < the %.0f h film-formation hold (Table 5-14: 14-21 days, "
+                        "UFC 3-230-13) on %s — the hold is unattended (no crew, no skid) so several circuits "
+                        "may hold at the same time" % (ex[2], ex[1], ", ".join(x[0] for x in short["HOLD"][:8])))
+    if detail:
+        problems.append(pname + ": stage spans fall short of the occupied hours the declared flow needs "
+                        "(n x V_f / (q x 60) + required periods, 23 25 16 3.10(b)) — " + "; ".join(detail[:4])
+                        + " — extend those start_h..finish_h to cover the need; V_f is the FLUSH volume of "
+                        "that circuit (pipework + hold-up of components NOT bypassed, 3.6)")
+    if len(vf) >= 2 and len(set(round(x, 2) for x in vf.values())) == 1:
+        problems.append(pname + ": circuit_volume_gal is %.2f on every circuit — the FLUSH volume differs per "
+                        "circuit (pipework by isometric + hold-up of components NOT bypassed, 23 25 16 "
+                        "3.6/3.9): compute it per circuit from M-601 (length x ID area x legs) and M-602"
+                        % next(iter(vf.values())))
+    return problems
+
 def _cross_checks(tables, task_root=None):
     problems = []
+    # P0-10: the power gate first so the over-kW event the model has to change sits at the top of
+    # the zip fix prompt (9b: it sat behind two HYDRO lines and was the last thing left unfixed).
+    try:
+        problems.extend(_power_check(tables, task_root, _task_doc_texts(task_root)))
+    except Exception as exc:
+        problems.append("power check failed: " + str(exc)[:100])
     try:
         problems.extend(_hydro_checks(tables, task_root))
     except Exception as exc:
         problems.append("hydro check failed: " + str(exc)[:100])
     try:
-        problems.extend(_power_check(tables, task_root, _task_doc_texts(task_root)))
+        problems.extend(_duration_checks(tables, task_root))
     except Exception as exc:
-        problems.append("power check failed: " + str(exc)[:100])
+        problems.append("duration check failed: " + str(exc)[:100])
     try:
         problems.extend(_stage_coverage(tables))
     except Exception as exc:
@@ -1878,6 +2164,9 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
         pex = payload.get("power_extract")
         if isinstance(pex, dict):
             await session.log("P0-9b power extract: " + json.dumps(pex, ensure_ascii=False)[:200])
+        dex = payload.get("duration_extract")
+        if isinstance(dex, dict):
+            await session.log("P0-10 duration extract: " + json.dumps(dex, ensure_ascii=False)[:200])
         for name in payload.get("missing", []):
             problems.append(f"{name} missing from {posixpath.basename(path)}")
         for item in payload.get("invalid", []):
