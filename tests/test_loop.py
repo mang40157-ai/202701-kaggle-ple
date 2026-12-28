@@ -954,6 +954,18 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info.get("rows"), 3)
         self.assertEqual(info.get("documents"), ["23 25 16", "M-601"])
 
+    # P0-8a 사고: 6열 헤더(id,...) 아래에 모델이 id 없이 5열 행을 써서 document 열이 밀렸다.
+    def test_register_rows_missing_the_id_column_are_reported_as_shifted(self):
+        register = ("id,document,clause,requirement,value,items_bound\n"
+                    "1,23 25 16,3.9.1,Conductivity limit,50,Rinse\n"
+                    "23 25 16,cl. 3.9,Rinse conductivity limit,50,Rinse\n"
+                    "M-601,Table 2,Flush velocity minimum,3.28,Flush\n")
+        result = self._check({"constraint_register.csv": register})
+        joined = " | ".join(result["invalid"])
+        self.assertIn("are shifted", joined)
+        self.assertIn("id,document,clause,requirement,value,items_bound", joined)
+        self.assertIn("put the id first", joined)
+
     # P0-8: register 거절 도움말이 누락 hard 11행 압축표(문서|조항|요구|값)로 교체됐다.
     def test_register_problem_lists_hard_rows_compactly(self):
         register = ("id,document,clause,requirement,value,items_bound\n"

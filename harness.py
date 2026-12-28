@@ -796,10 +796,11 @@ _REGISTER_HARD_ROWS = (
     "CX-01 | TM-4 | turnover milestone | day 47"
 )
 _REGISTER_HELP = (
-    "a hard requirement missing from the register makes its families not count; a "
-    "superseded/cancelled/non-adopted document as a row's authority fails the register. Columns: "
-    "document (filename code, never SPEC), clause, requirement, value, items_bound. Add these hard "
-    "rows [document | clause | requirement | value]: " + _REGISTER_HARD_ROWS
+    "hard requirement missing from the register → its families do not count; a "
+    "superseded/cancelled/non-adopted document as authority fails the register. Keep the columns "
+    "id,document,clause,requirement,value,items_bound — every row starts with an id (1,2,3,...), "
+    "e.g. `2,UFC 3-230-13,5-3.7,flush velocity,3.28 ft/s,X`. Add these hard rows as "
+    "document | clause | requirement | value: " + _REGISTER_HARD_ROWS
 )
 
 def _register_check(tables):
@@ -821,10 +822,17 @@ def _register_check(tables):
         notes = []
         if len(data) < 3:
             notes.append("only " + str(len(data)) + " requirement row(s)")
-        unmatched, superseded = [], []
+        width = len(header)
+        ii = _col(header, ("id", "no", "req_id"))
+        unmatched, superseded, shifted = [], [], []
         for idx, r in enumerate(data, 2):
             doc = str(r[di]).strip() if di < len(r) else ""
             clause = str(r[cl]).strip() if cl < len(r) else ""
+            idv = str(r[ii]).strip() if 0 <= ii < len(r) else ""
+            if len(r) < width or (ii >= 0 and docs and _match_document(idv, docs) is not None
+                                  and _match_document(doc, docs) is None):
+                shifted.append(str(idx))
+                continue
             if _is_filler(doc) or _is_filler(clause):
                 notes.append("row " + str(idx) + " has no document/clause citation")
                 continue
@@ -835,6 +843,9 @@ def _register_check(tables):
                 unmatched.append(str(idx) + ":" + doc[:40])
             elif _SUPERSEDED_RE.search(match):
                 superseded.append(str(idx) + ":" + doc[:40] + " -> " + match[:60])
+        if shifted:
+            notes.append("row(s) " + ", ".join(shifted[:6]) + " are shifted — the id column is missing "
+                         "(row order is id,document,clause,requirement,value,items_bound; put the id first)")
         if unmatched:
             notes.append("row(s) " + ", ".join(unmatched[:6])
                          + " cite a document that matches no task document file")
@@ -1135,7 +1146,8 @@ def _schedule_checks(tables, task_root=None):
                                else "the rented units"))
     if early:
         problems.append(name + ": " + "; ".join(early[:3])
-                        + " — a unit cannot be booked before it is delivered")
+                        + " — a unit cannot be booked before it is delivered; use the other units before that "
+                        "hour and keep flush_plan.csv skid_id the same")
 
     if plan is not None and unit_keys:
         pname, prows, phdr, pci, psi = plan
@@ -1165,7 +1177,8 @@ def _schedule_checks(tables, task_root=None):
                     mism.append(k[0] + "/" + k[1] + " plan " + "+".join(sorted(plan_units[k]))
                                 + " vs schedule " + "+".join(sorted(sched_units[k])))
             if mism:
-                problems.append(name + " vs " + pname + ": skid units differ for " + "; ".join(mism[:3]))
+                problems.append(name + " vs " + pname + ": skid units differ for " + "; ".join(mism[:3])
+                                + " — set the same unit ids on that circuit/stage in both files")
 
     if dlimit and plan is not None:
         pname, prows, phdr, pci, psi = plan
