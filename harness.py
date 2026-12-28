@@ -1766,6 +1766,39 @@ def _period_rules(task_root, texts):
                         rules["film_d"] = min(rules["film_d"], lo) if "film_d" in rules else lo
     return rules or None
 
+def _nobypass_holdup(task_root):
+    """Hold-up volumes of the xlsx rows that stay in the flushed path ('no bypass') — the part of
+    the FLUSH volume 23 25 16 cl.3.6 adds to the pipework (M-602 'No bypass' rows)."""
+    out = []
+    if not task_root or not os.path.isdir(task_root):
+        return out
+    for cur, dirs, fns in os.walk(task_root):
+        dirs[:] = [d for d in dirs if d.lower() not in _DOC_SKIP_DIRS]
+        for fn in sorted(fns):
+            if not fn.lower().endswith(".xlsx"):
+                continue
+            for _sn, rows in _xlsx_sheets(os.path.join(cur, fn)):
+                if len(rows) < 2:
+                    continue
+                hdr = [str(c).strip().lower() for c in rows[0]]
+                hi = next((i for i, h in enumerate(hdr)
+                           if "hold-up" in h or "hold up" in h or "holdup" in h), -1)
+                bi = next((i for i, h in enumerate(hdr) if "bypass" in h), -1)
+                if hi < 0 or bi < 0:
+                    continue
+                for r in rows[1:]:
+                    if hi < len(r) and bi < len(r):
+                        prov = str(r[bi]).lower()
+                        if "no bypass" in prov or "no-bypass" in prov:
+                            try:
+                                v = float(str(r[hi]).replace(",", ""))
+                            except ValueError:
+                                continue
+                            tag = str(r[0]).strip()
+                            if tag and v > 0 and (tag, v) not in out:
+                                out.append((tag, v))
+    return out
+
 def _duration_checks(tables, task_root):
     """P0-10: 23 25 16 cl.3.10 b — a stage lasts as long as its activities OCCUPY. Each stage's
     scheduled span must cover the hours its own declared flow needs (n x V / (q x 60)) plus the
@@ -1952,10 +1985,13 @@ def _duration_checks(tables, task_root):
                         "UFC 3-230-13) on %s — the hold is unattended (no crew, no skid) so several circuits "
                         "may hold at the same time" % (ex[2], ex[1], ", ".join(x[0] for x in short["HOLD"][:8])))
     if detail:
+        nb = _nobypass_holdup(task_root)
+        extra = (" (V_f = pipework + hold-up of components NOT bypassed, 3.6; M-602 no-bypass rows: "
+                 + ", ".join("%s %s gal" % (t, format(int(v), ",")) for t, v in nb[:4])
+                 + " — add the one(s) in the circuit to its pipework volume)") if nb else ""
         problems.append(pname + ": stage spans fall short of the occupied hours the declared flow needs "
                         "(n x V_f / (q x 60) + required periods, 23 25 16 3.10(b)) — " + "; ".join(detail[:4])
-                        + " — extend those start_h..finish_h to cover the need; V_f is the FLUSH volume of "
-                        "that circuit (pipework + hold-up of components NOT bypassed, 3.6)")
+                        + " — extend those start_h..finish_h to cover the need" + extra)
     if len(vf) >= 2 and len(set(round(x, 2) for x in vf.values())) == 1:
         problems.append(pname + ": circuit_volume_gal is %.2f on every circuit — the FLUSH volume differs per "
                         "circuit (pipework by isometric + hold-up of components NOT bypassed, 23 25 16 "

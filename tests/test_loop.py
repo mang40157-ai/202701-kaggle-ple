@@ -1621,7 +1621,7 @@ class P10DurationGateTest(unittest.TestCase):
         return (b"%PDF-1.4\n" + pad + b"1 0 obj\n<< /Length " + str(len(stream)).encode()
                 + b" >>\nstream\n" + stream + b"\nendstream\nendobj\n%%EOF\n")
 
-    def _check(self, files: dict, ufc=True):
+    def _check(self, files: dict, ufc=True, m602=False):
         import contextlib
         import io
         import json
@@ -1635,6 +1635,16 @@ class P10DurationGateTest(unittest.TestCase):
             os.makedirs(os.path.join(td, "standards"))
             with open(os.path.join(td, "specs", "23_21_16_Hydronic_Piping_Rev3.docx"), "wb") as fh:
                 fh.write(self._docx_bytes(self.SPEC))
+            if m602:
+                os.makedirs(os.path.join(td, "schedules"))
+                with open(os.path.join(td, "schedules", "M-602_Equipment_Schedule.xlsx"), "wb") as fh:
+                    fh.write(P09PowerGateTest._xlsx_bytes([
+                        ["Tag", "Description", "Hold-up Volume (gal)", "Isolation and Bypass Provision"],
+                        ["PMP-101", "Primary PCW pump set", 2400,
+                         "No bypass; component remains in the flushed path"],
+                        ["HX-201A", "Plate heat exchanger", 2350,
+                         "Full-size temporary bypass spool provided"],
+                    ]))
             if ufc:
                 with open(os.path.join(td, "standards",
                                        "UFC_3-230-13_Industrial_Water_Treatment_2023.pdf"), "wb") as fh:
@@ -1709,6 +1719,13 @@ class P10DurationGateTest(unittest.TestCase):
         joined = " | ".join(self._check({"flush_plan.csv": self._plan(vf1="30000", vf2="30000"),
                                            "schedule.csv": s})["invalid"])
         self.assertIn("circuit_volume_gal is 30000.00 on every circuit", joined)
+
+    def test_no_bypass_hold_up_is_named_in_the_shortfall_message(self):
+        short = self._sched(c1_flush=(0, 8), c1_clean=(8, 16), c2_hold=None)
+        joined = " | ".join(self._check({"flush_plan.csv": self._plan(), "schedule.csv": short},
+                                           m602=True)["invalid"])
+        self.assertIn("M-602 no-bypass rows: PMP-101 2,400 gal", joined)
+        self.assertNotIn("HX-201A", joined)
 
     def test_cancelled_standard_is_not_used_for_the_periods(self):
         # the cancelled 2005 UFC says 48 h / 30-60 days; the current edition's 24 h / 14 days must win
