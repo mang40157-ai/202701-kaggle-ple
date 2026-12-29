@@ -68,6 +68,8 @@ TASK_TOKEN_CAP = env_int("PLE_TASK_TOKEN_CAP", 0)
 # An archive problem the model cannot clear (a false positive of the check) must not eat a budget
 # of hundreds of calls. 0 keeps the old behaviour: refuse until the calls run out.
 MAX_ZIP_REFUSALS = env_int("PLE_MAX_ZIP_REFUSALS", 0)
+# Off only for an ablation run: what the archive check is worth.
+SUBMISSION_CHECK = env_int("PLE_SUBMISSION_CHECK", 1) > 0
 STRONG_PROMPT = (os.environ.get("PLE_PROMPT") or "").strip().lower() == "strong"
 # 2026-12-28 P0-5b: once fewer than this many tokens remain in the context window (measured on the
 # last reply's input tokens), tell the model to stop running big exec heredocs and only patch
@@ -1344,6 +1346,8 @@ def _extract_zip_check(result) -> dict | None:
 async def _refresh_zip_check(session, tools, parsed: dict) -> None:
     """Check a written .zip deliverable against the members and formats its instruction names."""
     state = _zip_state(session)
+    if not SUBMISSION_CHECK:
+        return
     zip_paths = [path for path in parsed.get("deliverables", [])
                  if str(path).lower().endswith(".zip") and _is_written(session, path)]
     required = _required_zip_members(getattr(session, "instruction", "") or "", zip_paths)

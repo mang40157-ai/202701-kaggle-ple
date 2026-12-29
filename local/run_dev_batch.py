@@ -60,7 +60,7 @@ def git(folder: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def stage_entry(work: Path, commit: str, model: str) -> Path:
+def stage_entry(work: Path, commit: str, model: str, settings: list[str]) -> Path:
     entry = work / "entry"
     if not entry.is_dir():
         work.mkdir(parents=True, exist_ok=True)
@@ -72,6 +72,11 @@ def stage_entry(work: Path, commit: str, model: str) -> Path:
             sys.exit("submission.yaml has no model_api line")
         if model.startswith("openai-compatible/"):
             text += "model_base_url: https://llm.example.org/v1\n"      # --model-base-url replaces it
+        for setting in settings:
+            name, _, value = setting.partition("=")
+            if not re.fullmatch(r"PLE_[A-Z_]+", name) or not re.fullmatch(r"[\w.-]+", value):
+                sys.exit(f"--set takes PLE_NAME=value, not {setting!r}")
+            text = re.sub(r"^env:\n", f'env:\n  {name}: "{value}"\n', text, count=1, flags=re.M)
         manifest.write_text(text, encoding="utf-8")
         git(entry, "-c", "user.name=local-run", "-c", "user.email=local-run@localhost",
             "commit", "-qam", f"local run on {model}", "--allow-empty")
@@ -163,6 +168,8 @@ def main() -> int:
     ap.add_argument("--label", required=True, help="name of this configuration in the figures, e.g. gemma")
     ap.add_argument("--model", required=True, help="model_api of the local run")
     ap.add_argument("--model-base-url", help="for openai-compatible/<model>")
+    ap.add_argument("--set", action="append", default=[], metavar="PLE_NAME=VALUE",
+                    help="a harness setting for this label only (an ablation); repeat for more")
     ap.add_argument("--tasks", default="light", help="light (17, no MCP), heavy (12), all, or ids")
     ap.add_argument("--until", help="HH:MM; no task starts that could run past it")
     ap.add_argument("--root", type=Path, default=Path.home() / "ple-work" / "batch")
@@ -176,8 +183,8 @@ def main() -> int:
     preflight(args)
 
     commit = git(REPO, "rev-parse", "HEAD")
-    work = args.root / f"{args.label}-{commit[:7]}"
-    entry = stage_entry(work, commit, args.model)
+    work = args.root / f"{re.sub(r'[^A-Za-z0-9.]+', '-', args.label).strip('-')}-{commit[:7]}"
+    entry = stage_entry(work, commit, args.model, args.set)
     ledger, end = args.root / "results.csv", deadline(args.until)
     queue = choose(dev_tasks(args.kit), args.tasks)
     print(f"{args.label} @ {commit[:7]} on {args.model}: {len(queue)} tasks", flush=True)

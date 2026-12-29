@@ -44,11 +44,13 @@ with the template switched off, which is why it was taken out.
 
 ```bash
 # one task after another on a local model, resumable, one ledger (results.csv)
-python3 local/run_dev_batch.py --kit ../ple --env-file ../proxy.cfg --label gemma \\
+python3 local/run_dev_batch.py --kit ../ple --env-file ../proxy.cfg --label gemma \
     --model google-cloud/gemma-4-26b --tasks light --until 07:30
 python3 local/make_figures.py ~/ple-work/batch/results.csv --kit ../ple --out figures
 ```
 
+An ablation is the same command with another label and a setting, for example
+`--label "gemma, no check" --set PLE_SUBMISSION_CHECK=0` or `--set PLE_WRITE_GATE_CALL=0`.
 `light` is the 17 tasks without MCP servers; the 12 others need images of about 17 GB.
 
 ## Running the tests (no Docker, no paid model)
