@@ -2312,3 +2312,74 @@ class P14GoverningControlRangeTest(unittest.TestCase):
         self.assertIn("soft_day", tpl)     # one softened turnover fill per calendar day
         self.assertIn("minimum of\\s*(\\d+)\\s*ppm\\s+of\\s+tolyltriazole", tpl)
         self.assertIn("SOFTENED WATER OUTLET", tpl)
+
+
+class P15DeliverableIntegrityTest(unittest.TestCase):
+    """P0-15: general deliverable integrity — an empty CAD drawing (DXF with no entity) is rejected,
+    and a code a deliverable introduces that appears in no task document is returned as a
+    non-blocking provenance advisory (no task names or values)."""
+
+    EMPTY_DXF = "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF"
+    DRAWN_DXF = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nZONE\n0\nENDSEC\n0\nEOF"
+    NARRATIVE = "# Plan\n\n" + "\n".join(["Line of the design basis narrative."] * 5) + "\n"
+
+    def _check(self, files, task_root=None):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, text in files.items():
+                    z.writestr(name, text)
+            script = harness._zip_check_script(path, list(files), task_root=task_root)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    def test_empty_dxf_is_flagged_and_a_drawn_dxf_is_not(self):
+        empty = self._check({"plan.md": self.NARRATIVE, "plan.dxf": self.EMPTY_DXF})
+        self.assertTrue(any("DXF has no entities" in x for x in empty["invalid"]))
+        drawn = self._check({"plan.md": self.NARRATIVE, "plan.dxf": self.DRAWN_DXF})
+        self.assertFalse(any("DXF has no entities" in x for x in drawn["invalid"]))
+
+    def test_code_absent_from_every_task_document_is_advisory_only(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "library"))
+            with open(os.path.join(td, "task.md"), "w", encoding="utf-8") as fh:
+                fh.write("Product plan: use pattern 24/6 and grade AX-7 from the catalogue.\n")
+            with open(os.path.join(td, "library", "notes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("Connector types offered: ZIP-B, ZIP-C.\n")
+            res = self._check({
+                "plan.md": self.NARRATIVE,
+                "design.csv": "item,grade,pattern,connector\nA1,AX-7,24/6,ZIP-Q\nA2,AX-7,24/6,ZIP-B\n",
+            }, task_root=td)
+        self.assertEqual(res.get("unverified"), ["ZIP-Q"])
+        self.assertFalse(any("ZIP-Q" in x for x in res["invalid"]))
+
+    def test_advisory_reaches_the_prompts(self):
+        import harness
+
+        self.assertNotIn("VALUE CHECK", harness._zip_passed_prompt(7))
+        text = harness._zip_passed_prompt(7, None, ["design.xlsx: ZIP-Q"])
+        self.assertIn("VALUE CHECK", text)
+        self.assertIn("ZIP-Q", text)
+        answer = harness._advisory_answer_prompt(["design.xlsx: ZIP-Q"], 20)
+        self.assertIn("ZIP-Q", answer)
+
+        class _S:
+            pass
+
+        s = _S()
+        s._zip_state = {"advisories": ["design.xlsx: ZIP-Q"]}
+        self.assertEqual(harness._zip_advisories(s), ["design.xlsx: ZIP-Q"])

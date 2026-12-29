@@ -172,6 +172,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     last_write_nudge = -99
     gate_announced = False
     refused_answers = 0
+    advisory_refusals = 0
     stale_nudges = 0
     zip_problem_history: set[str] = set()
     last_tool_error = ""
@@ -315,8 +316,11 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     calls_left = max(0, MAX_MODEL_CALLS - model_calls)
                     if calls_left > 0:
                         messages.append({"role": "user", "content": _zip_passed_prompt(
-                            calls_left, _register_info_from_state(after_state))})
-                    await session.log(f"zip check at call {model_calls}: ok")
+                            calls_left, _register_info_from_state(after_state),
+                            after_state.get("advisories"))})
+                    await session.log(f"zip check at call {model_calls}: ok"
+                                      + (" | unverified: " + "; ".join(after_state.get("advisories") or [])[:200]
+                                         if after_state.get("advisories") else ""))
                 zip_problem_history.update(after_zip)
             # 2026-12-22 밤샘 5차: 같은 실패가 두 번 연속 나오면(실측: DXF 경계 추출에 7콜 소진)
             # 같은 경로를 반복하지 말고 다른 입력·방법으로 전환하도록 한 번만 안내한다.
@@ -374,6 +378,17 @@ async def solve(session, model: ModelClient | None = None) -> str:
             messages.append({"role": "assistant", "content": draft})
             messages.append({"role": "user", "content": _zip_answer_prompt(zip_now, model_calls)})
             await session.log(f"answer refused (zip incomplete) at call {model_calls}: " + "; ".join(zip_now[:6]))
+            continue
+        # P0-15: a deliverable code that appears in no task document is not final either — one
+        # round, only while calls remain, pointing the model at the task's own tables.
+        adv_now = _zip_advisories(session)
+        if (adv_now and not missing_now and advisory_refusals < 1
+                and (MAX_MODEL_CALLS - model_calls) >= 3 and not _out_of_time(session)):
+            advisory_refusals += 1
+            messages.append({"role": "assistant", "content": draft})
+            messages.append({"role": "user", "content": _advisory_answer_prompt(adv_now, model_calls)})
+            await session.log(f"answer refused (unverified values) at call {model_calls}: "
+                              + "; ".join(adv_now[:3])[:300])
             continue
 
         verdict = constraints_module.check_constraints(text=draft)
@@ -475,6 +490,11 @@ def _zip_state(session) -> dict:
 def _zip_problems(session) -> list[str]:
     """Member/format problems of the submission archive; empty when it is complete or not checked."""
     return list(_zip_state(session).get("problems") or [])
+
+
+def _zip_advisories(session) -> list[str]:
+    """P0-15: deliverable codes that appear in no task document (provenance advisory, not a blocker)."""
+    return list(_zip_state(session).get("advisories") or [])
 
 
 def _register_info_from_state(state: dict) -> dict | None:
@@ -2072,11 +2092,116 @@ def _cross_checks(tables, task_root=None):
         problems.append("schedule check failed: " + str(exc)[:100])
     return problems
 
+# --- P0-15: general deliverable integrity (no task names or values) ----------------------------
+# 1) A CAD member must hold geometry: an empty DXF (SECTION/ENTITIES with no entity) parsed cleanly
+#    and passed the old check.
+# 2) Value provenance advisory: code-like tokens a deliverable introduces (e.g. "WIDGET-Q", "24/6")
+#    that appear in no task document are reported back so the model checks the source catalogue or
+#    table instead of inventing a designation.
+_CODE_TOKEN_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9]*[-/][A-Za-z0-9][A-Za-z0-9/-]*|\d+/\d+)$")
+_CODE_STOP = frozenset({"n/a", "na", "none", "tbd", "tba", "todo", "true", "false", "yes", "no"})
+_REF_SKIP_DIRS = frozenset({"output", ".git", "__pycache__", "node_modules", ".venv", "venv",
+                            "submission_files", "artifacts"})
+_REF_TEXT_EXTS = (".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml", ".dxf", ".py")
+
+def _ref_corpus(root, limit_chars=6000000, pdf_limit=200000):
+    """Lower-cased text of the task's own documents, for the deliverable-code provenance check."""
+    parts, total = [], 0
+    if not root or not os.path.isdir(root):
+        return ""
+    pdfs = []
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in _REF_SKIP_DIRS]
+        for fn in sorted(files):
+            low = fn.lower()
+            p = os.path.join(cur, fn)
+            try:
+                if os.path.getsize(p) > 4 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            txt = ""
+            try:
+                if low.endswith(_REF_TEXT_EXTS):
+                    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read(600000)
+                elif low.endswith(".docx"):
+                    zz = zipfile.ZipFile(p)
+                    raw = zz.read("word/document.xml").decode("utf-8", "replace")
+                    txt = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+                elif low.endswith(".xlsx"):
+                    zz = zipfile.ZipFile(p)
+                    for nm in zz.namelist():
+                        if nm.startswith("xl/") and nm.endswith(".xml"):
+                            raw = zz.read(nm).decode("utf-8", "replace")
+                            txt += " " + html.unescape(re.sub(r"<[^>]+>", " ", raw))[:200000]
+                elif low.endswith(".pdf"):
+                    pdfs.append(p)
+            except Exception:
+                continue
+            if txt:
+                parts.append(txt)
+                total += len(txt)
+                if total >= limit_chars:
+                    break
+        if total >= limit_chars:
+            break
+    if pdfs and total < limit_chars and pdf_limit > 0:
+        try:
+            import pdfplumber
+        except Exception:
+            pdfplumber = None
+        if pdfplumber is not None:
+            space = pdf_limit
+            for p in pdfs[:6]:
+                if space <= 0:
+                    break
+                try:
+                    with pdfplumber.open(p) as pdf:
+                        for page in pdf.pages[:30]:
+                            t = page.extract_text() or ""
+                            parts.append(t)
+                            space -= len(t)
+                            if space <= 0:
+                                break
+                except Exception:
+                    continue
+    return "\n".join(parts).lower()
+
+def _code_tokens(values):
+    cnt = {}
+    for val in values:
+        s = str(val).strip()
+        if not s or len(s) > 40:
+            continue
+        for tok in re.split(r"[\s,;()\[\]]+", s):
+            t = tok.strip(".")
+            if not (3 <= len(t) <= 16) or not _CODE_TOKEN_RE.match(t):
+                continue
+            if not (any(ch.isupper() for ch in t) or any(ch.isdigit() for ch in t)):
+                continue
+            if t.lower() in _CODE_STOP:
+                continue
+            cnt[t] = cnt.get(t, 0) + 1
+    return cnt
+
+def _unverified_codes(values, root):
+    toks = _code_tokens(values)
+    if not toks:
+        return []
+    corpus = _ref_corpus(root)
+    if not corpus:
+        return []
+    miss = [(t, n) for t, n in toks.items() if t.lower() not in corpus]
+    miss.sort(key=lambda x: (-x[1], x[0]))
+    return [t for t, _ in miss][:10]
+
 def check():
     if not zipfile.is_zipfile(zip_path):
         res["invalid"].append("not a zip archive")
         return
     csv_tables = {}
+    member_text = []
     z = zipfile.ZipFile(zip_path)
     names = z.namelist()
     for name in members:
@@ -2126,6 +2251,14 @@ def check():
                             return False
 
                         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                        try:
+                            for ws in wb.worksheets:
+                                for row in ws.iter_rows(values_only=True):
+                                    for cell in row:
+                                        if isinstance(cell, str) and cell.strip():
+                                            member_text.append(cell)
+                        except Exception:
+                            pass
                         if not wb.sheetnames:
                             res["invalid"].append(name + ": workbook has no sheets")
                         else:
@@ -2157,9 +2290,24 @@ def check():
                 doc = ezdxf.read(io.StringIO(data.decode("utf-8", "replace")))
                 if doc.audit().has_errors:
                     res["invalid"].append(name + ": DXF audit found errors")
+                else:
+                    try:
+                        n_ent = sum(len(list(layout)) for layout in doc.layouts)
+                    except Exception:
+                        n_ent = 0
+                    if n_ent == 0:
+                        res["invalid"].append(name + ": DXF has no entities — the drawing is empty; "
+                                                          "draw the geometry the instruction names")
             except ImportError:
                 if b"SECTION" not in data:
                     res["invalid"].append(name + ": not a DXF (no SECTION)")
+                else:
+                    txt_dxf = data.decode("utf-8", "replace").replace("\r", "")
+                    mm = re.search(r"ENTITIES\s*\n(.*?)\n\s*0\s*\n\s*ENDSEC", txt_dxf, re.S)
+                    body = mm.group(1).strip() if mm else ""
+                    if not mm or not body:
+                        res["invalid"].append(name + ": DXF has no entities — the drawing is empty; "
+                                                          "draw the geometry the instruction names")
             except Exception as exc:
                 res["invalid"].append(name + ": not a valid DXF (" + str(exc)[:80] + ")")
         elif low.endswith((".csv", ".json", ".md", ".txt", ".yaml", ".yml")):
@@ -2171,6 +2319,7 @@ def check():
                 try:
                     csv_tables[name] = [r for r in csv.reader(io.StringIO(txt))
                                         if any(str(c).strip() for c in r)]
+                    member_text.extend(str(c) for r in csv_tables[name] for c in r)
                 except Exception:
                     pass
     res["invalid"].extend(_cross_checks(csv_tables, task_root))
@@ -2178,6 +2327,10 @@ def check():
         res["register_info"] = _register_info(csv_tables)
     except Exception:
         res["register_info"] = {}
+    try:
+        res["unverified"] = _unverified_codes(member_text, task_root)
+    except Exception:
+        res["unverified"] = []
 
 try:
     check()
@@ -2224,9 +2377,10 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
                  if str(path).lower().endswith(".zip") and _is_written(session, path)]
     required = _required_zip_members(getattr(session, "instruction", "") or "", zip_paths)
     if not zip_paths or not required:
-        state["checked"], state["problems"], state["report"] = False, [], {}
+        state["checked"], state["problems"], state["report"], state["advisories"] = False, [], {}, []
         return
     problems: list[str] = []
+    advisories: list[str] = []
     report: dict[str, dict] = {}
     task_root = getattr(tools, "project_root", None)
     for path in zip_paths:
@@ -2244,6 +2398,9 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
             problems.append(f"{posixpath.basename(path)}: check returned no result")
             continue
         report[path] = payload
+        unv = payload.get("unverified")
+        if isinstance(unv, list) and unv:
+            advisories.append(f"{posixpath.basename(path)}: " + ", ".join(str(x) for x in unv[:6]))
         ex = payload.get("hydro_extract")
         if isinstance(ex, dict):
             await session.log("P0-9 extract: " + json.dumps(ex, ensure_ascii=False)[:200])
@@ -2260,6 +2417,7 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
     state["checked"] = True
     state["report"] = report
     state["problems"] = problems
+    state["advisories"] = advisories
 
 
 def _tool_error_signature(name: str, result) -> str:
@@ -2315,7 +2473,21 @@ def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] 
     )
 
 
-def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> str:
+def _advisory_answer_prompt(advisories: list[str], model_calls: int) -> str:
+    """P0-15: refuse an answer whose deliverables carry codes found in no task document."""
+    left = max(0, MAX_MODEL_CALLS - model_calls)
+    return (
+        "Before you finish: these codes in your deliverables do not appear in any task document: "
+        + "; ".join(str(a) for a in advisories[:4])
+        + f". Confirm each one against the task's own documents or reference tables (a catalogue may "
+          f"be a PDF) and correct any designation the documents do not list; you still have {left} "
+          "model calls — read the source table, fix the deliverable and rebuild the archive in a "
+          "short exec call, then finish."
+    )
+
+
+def _zip_passed_prompt(calls_left: int, register_info: dict | None = None,
+                       advisories: list[str] | None = None) -> str:
     # 2026-12-22 밤샘 4차(페이블 지적): "PASSED"라는 말이 완료로 읽혀 모델이 멈췄다.
     # 형식·행 검사만 통과했다는 점과 아직 내용은 채점 전이라는 점을 분명히 한다.
     # P0-9: compressed (1,097 -> ~700 chars) for context headroom.
@@ -2329,6 +2501,11 @@ def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> st
                    "missing from it makes every family it governs not passed. Add one row for every "
                    "requirement you applied — real document code, clause, requirement, value and items_bound "
                    "(stdlib csv/json/zipfile or openpyxl; pandas is NOT installed).")
+    adv = ""
+    if advisories:
+        adv = (" VALUE CHECK: these codes in your deliverables appear in no task document — confirm "
+               "each against the project's own tables or catalogue (and replace any designation that "
+               "is not listed there): " + "; ".join(str(a) for a in advisories[:3]) + ".")
     return (
         "FORMAT CHECK PASSED — CONTENT NOT YET VERIFIED. Every named file is inside the archive and holds "
         "data rows, but the grader still checks the engineering values inside those files. Only values you "
@@ -2338,7 +2515,7 @@ def _zip_passed_prompt(calls_left: int, register_info: dict | None = None) -> st
         f"You still have {calls_left} model calls: fill the real computed values in every table for every "
         "circuit and stage, keep the files consistent, rebuild the archive after each change, and do not "
         "stop while calls remain. Keep each change short (a write_file patch or a command under ~15 lines) "
-        "so it is not cut off." + reg
+        "so it is not cut off." + reg + adv
     )
 
 
