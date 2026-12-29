@@ -37,6 +37,7 @@ class StrictGateway:
         self.turns = list(turns)
         self.refuse_images = refuse_images
         self.efforts = efforts
+        self.reasoning = REASONING_TOKENS
         self.requests: list[dict] = []
         self.refusals: list[str] = []
         ref = self
@@ -80,7 +81,7 @@ class StrictGateway:
             calls = message.get("tool_calls") or []
             answered = {m.get("tool_call_id") for m in messages[index + 1:] if m.get("role") == "tool"}
             for call in calls:
-                if not (call.get("provider_specific_fields") or {}).get("thought_signature"):
+                if self.reasoning and not (call.get("provider_specific_fields") or {}).get("thought_signature"):
                     return "Function call is missing a thought_signature"
                 if call["id"] not in answered:
                     return f"tool call {call['id']} has no response"
@@ -89,7 +90,7 @@ class StrictGateway:
 
     def answer(self, body: dict) -> dict:
         limit = body.get("max_completion_tokens") or body.get("max_tokens") or 65536
-        if limit <= REASONING_TOKENS:
+        if limit <= self.reasoning:
             return self._completion({"role": "assistant", "content": ""}, "length", limit)
         if not self.turns or body.get("tool_choice") == "none":
             return self._completion({"role": "assistant", "content": "done"}, "stop", REASONING_TOKENS + 5)

@@ -35,6 +35,7 @@ from ple_agent import profile as profile_module
 PROFILE = profile_module.apply()
 
 from ple_agent import constraints as constraints_module
+from ple_agent import contract as contract_module
 from ple_agent import parse as parse_module
 from ple_agent.mcp import McpClient
 from ple_agent.model import (ModelClient, ModelError, context_window, dump_tool_arguments,
@@ -70,6 +71,8 @@ TASK_TOKEN_CAP = env_int("PLE_TASK_TOKEN_CAP", 0)
 MAX_ZIP_REFUSALS = env_int("PLE_MAX_ZIP_REFUSALS", 0)
 # Off only for an ablation run: what the archive check is worth.
 SUBMISSION_CHECK = env_int("PLE_SUBMISSION_CHECK", 1) > 0
+# Characters of the prompt given to the output contract (ple_agent/contract.py). 0 switches it off.
+CONTRACT_CHARS = env_int("PLE_CONTRACT_CHARS", 3500)
 STRONG_PROMPT = (os.environ.get("PLE_PROMPT") or "").strip().lower() == "strong"
 # 2026-12-28 P0-5b: once fewer than this many tokens remain in the context window (measured on the
 # last reply's input tokens), tell the model to stop running big exec heredocs and only patch
@@ -168,7 +171,7 @@ def _system_prompt() -> str:
 
 
 def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None,
-                 project_root: str | None = None) -> str:
+                 project_root: str | None = None, contract: str = "") -> str:
     limits = session.limits or {}
     budget = limits.get("agent_timeout_sec")
     budget_text = f"{int(budget)} seconds of task time" if isinstance(budget, (int, float)) else "no fixed limit"
@@ -183,6 +186,9 @@ def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = No
         f"Time budget: {budget_text}\n"
         f"MCP servers and their tools:\n{mcp_text}\n\n"
         f"Initial listing:\n{survey['listing']}\n\n"
+        + (f"Output contract, read from the task's own templates and instruction. Every key, sheet, column and "
+           f"layer below must be in your deliverable under exactly this name; start from the template file where "
+           f"there is one:\n{contract}\n\n" if contract else "") +
         f"Structured reading of the instruction (deterministic):\n"
         f"{json.dumps({k: parsed[k] for k in ('quantities', 'unrecognized_units', 'constraints', 'citations', 'deliverables', 'missing')}, ensure_ascii=False)[:6000]}\n\n"
         "Start by inspecting the files the task provides, then plan and execute. "
@@ -204,9 +210,11 @@ async def solve(session, model: ModelClient | None = None) -> str:
     parsed["deliverables"] = _resolve_deliverables(parsed.get("deliverables") or [], project_root)
     tools.default_paths = _document_candidates(survey["files"], parsed["deliverables"])
 
+    contract = await _read_contract(session, project_root)
+
     messages: list[dict] = [
         {"role": "system", "content": _system_prompt()},
-        {"role": "user", "content": _user_prompt(session, survey, parsed, mcp, project_root)},
+        {"role": "user", "content": _user_prompt(session, survey, parsed, mcp, project_root, contract)},
     ]
 
     model_calls = 0
@@ -493,6 +501,36 @@ async def solve(session, model: ModelClient | None = None) -> str:
         stop_reason = "submission_incomplete"
     return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error,
                          mcp)
+
+
+async def _read_contract(session, project_root: str) -> str:
+    """The deliverables' required names, from the task's templates and instruction (no model call)."""
+    session.contract_columns = contract_module.named_columns(session.instruction or "")
+    if CONTRACT_CHARS <= 0:
+        return ""
+    try:
+        result = await session.exec(contract_module.script(project_root), timeout_sec=60)
+        found = contract_module.parse(result.get("output"))
+    except TaskError as exc:
+        await session.log(f"contract: templates not read ({str(exc)[:120]})")
+        found = []
+    text = contract_module.describe(found, session.contract_columns, CONTRACT_CHARS)
+    await session.log(f"contract: {len(found)} template(s), {len(session.contract_columns)} column list(s), "
+                      f"{len(text)} characters")
+    return text
+
+
+async def _contract_problems(session, tools, archive: str) -> list[str]:
+    """Required names the archive misses. The template of a file the archive lacks is not its business."""
+    if CONTRACT_CHARS <= 0:
+        return []
+    command = contract_module.script(getattr(tools, "project_root", None) or session.workdir, archive,
+                                     getattr(session, "contract_columns", None))
+    try:
+        result = await session.exec(command, timeout_sec=60)
+    except TaskError:
+        return []
+    return [str(p) for p in contract_module.parse(result.get("output"))][:8]
 
 
 async def _start_mcp(session) -> McpClient:
@@ -1376,6 +1414,8 @@ async def _refresh_zip_check(session, tools, parsed: dict) -> None:
         unv = payload.get("unverified")
         if isinstance(unv, list) and unv:
             advisories.append(f"{posixpath.basename(path)}: " + ", ".join(str(x) for x in unv[:6]))
+        # first: a file the grader cannot parse makes every other fix worthless
+        problems.extend(await _contract_problems(session, tools, path))
         for name in payload.get("missing", []):
             problems.append(f"{name} missing from {posixpath.basename(path)}")
         for item in payload.get("invalid", []):

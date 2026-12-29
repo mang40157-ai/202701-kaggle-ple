@@ -22,6 +22,8 @@ SMALL = {
     "PLE_TASK_TIME_CAP_SEC": "3300",
     "PLE_WRITE_GATE_CALL": "8",
     "PLE_WRITE_GATE_SEC": "1500",
+    # about 1,000 of the 32k window's tokens, for the names a wrong guess would cost everything
+    "PLE_CONTRACT_CHARS": "3500",
 }
 
 STRONG = {
@@ -45,6 +47,7 @@ STRONG = {
     "PLE_KEEP_PROVIDER_FIELDS": "1",
     "PLE_SEND_TEMPERATURE": "0",
     "PLE_VISION": "1",
+    "PLE_CONTRACT_CHARS": "16000",
     "PLE_PROMPT": "strong",
 }
 
