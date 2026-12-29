@@ -2151,5 +2151,92 @@ class P12ScheduleRepairTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tools2.commands, [])
 
 
+class P13PlanRepairTest(unittest.IsolatedAsyncioTestCase):
+    """P0-13: deterministic flush_plan / chemistry completion — doc-driven, skips other tasks,
+    wrapper logs the marker line."""
+
+    def test_plan_repair_template_is_doc_driven_and_compiles(self):
+        import harness
+        tpl = harness._PLAN_REPAIR_TEMPLATE
+        for ph in ("__ZIP_PATH__", "__TASK_ROOT__", "__CMK_FALLBACK__"):
+            self.assertIn(ph, tpl)
+        script = tpl.replace("__ZIP_PATH__", "'x.zip'").replace("__TASK_ROOT__", "'/none'")
+        script = script.replace("__CMK_FALLBACK__", "500.0")
+        compile(script, "plan_repair", "exec")
+        # no circuit name, unit id, volume, floor flow or product code of one task is baked in
+        for literal in ("4021", "C4", "FS-600", "FS-1200", "5957", "500000", "360.2",
+                        "720.4", "CL-100", "ST-601", "HX-201"):
+            self.assertNotIn(literal, tpl)
+
+    def test_plan_repair_skips_a_task_without_the_schedules(self):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        import zipfile
+        import harness
+        plan = ("circuit_id,stage,skid_id,skids_parallel,flow_gpm,circuit_volume_gal,passes,duration_h\n"
+                "C1,HYDRO,NONE,0,,30000,0,0\n"
+                "C1,INITIAL_FLUSH,FS-600-A,1,50,30000,1,10\n")
+        sched = ("activity_id,circuit_id,stage,predecessor_ids,start_h,finish_h,skid_id,crew_id,"
+                 "water_draw_gal\nA1,C1,INITIAL_FLUSH,,0,10,FS-600-A,CREW-1,1000\n")
+        chem = "circuit_id,stage,product_id,target_ppm\nC1,CHEM_CLEAN,CHEM-01,100\n"
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "specs"))
+            with open(os.path.join(td, "specs", "unrelated.docx"), "wb") as fh:
+                fh.write(b"not a docx")
+            zp = os.path.join(td, "submission.zip")
+            with zipfile.ZipFile(zp, "w") as z:
+                z.writestr("flush_plan.csv", plan)
+                z.writestr("schedule.csv", sched)
+                z.writestr("chemistry_plan.csv", chem)
+            before = open(zp, "rb").read()
+            script = (harness._PLAN_REPAIR_TEMPLATE.replace("__ZIP_PATH__", repr(zp))
+                      .replace("__TASK_ROOT__", repr(td)).replace("__CMK_FALLBACK__", "500.0"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "plan_repair", "exec"), {})
+            self.assertIn("skipped=no_schedules", out.getvalue())
+            self.assertEqual(before, open(zp, "rb").read())
+
+    async def test_plan_repair_wrapper_logs_marker_and_skips_cleanly(self):
+        import harness
+
+        class Tools:
+            project_root = "/app"
+
+            def __init__(self, output):
+                self.commands = []
+                self.output = output
+
+            async def run(self, name, arguments):
+                self.commands.append((name, arguments))
+                return {"ok": True, "output": "noise\n" + self.output + "\n"}
+
+        class Session:
+            workdir = "/app"
+
+            def __init__(self):
+                self.logs = []
+
+            async def log(self, text):
+                self.logs.append(text)
+
+        parsed = {"deliverables": ["/app/output/submission.zip"]}
+        tools = Tools("__plan_repair__ rows=56 added=40 chem_rows=24 acts=59 makespan=766.0 "
+                      "sewer=405649/500000 maxday=76961 cmk=500.0(fallback) window=1128")
+        session = Session()
+        ok = await harness._repair_plan(tools, session, parsed, ["flush_plan.csv: ..."])
+        self.assertTrue(ok)
+        self.assertEqual(len(tools.commands), 1)
+        cmd = tools.commands[0][1]["command"]
+        self.assertNotIn("__TASK_ROOT__", cmd)
+        self.assertNotIn("__ZIP_PATH__", cmd)
+        self.assertTrue(any("auto-repair plan:" in lg for lg in session.logs))
+        # a skipped run (pre-flight gate or other task) leaves the zip untouched and returns False
+        tools2 = Tools("__plan_repair__ skipped=preflight makespan=1300.0 sewer=600000/500000")
+        self.assertFalse(await harness._repair_plan(tools2, session, parsed, ["flush_plan.csv: ..."]))
+
+
 if __name__ == "__main__":
     unittest.main()
