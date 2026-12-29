@@ -1,14 +1,9 @@
 name: ple-verified-harness
-model_api: google-cloud/gemma-4-26b
+model_api: google-cloud/gemini-4-hydrogen
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
+# Budgets come from ple_agent/profile.py, by model family. A PLE_* value set here overrides them.
 env:
   LOG_LEVEL: "info"
-  PLE_MAX_MODEL_CALLS: "40"
-  PLE_MAX_REFLECTIONS: "2"
-  PLE_MAX_OUTPUT_TOKENS: "2800"
-  PLE_TASK_TIME_CAP_SEC: "3300"
-  PLE_WRITE_GATE_CALL: "8"
-  PLE_WRITE_GATE_SEC: "1500"

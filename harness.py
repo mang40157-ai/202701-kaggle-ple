@@ -29,6 +29,11 @@ import re
 import shlex
 import time
 
+from ple_agent import profile as profile_module
+
+# Before anything reads a PLE_* setting: size the budgets for the model the evaluator injected.
+PROFILE = profile_module.apply()
+
 from ple_agent import constraints as constraints_module
 from ple_agent import parse as parse_module
 from ple_agent.mcp import McpClient
@@ -36,6 +41,7 @@ from ple_agent.model import (ModelClient, ModelError, context_window, dump_tool_
                              guarded_output_cap, next_input_estimate)
 from ple_agent.protocol import Cancelled, TaskError
 from ple_agent.tools import ToolRunner, env_int, to_json
+from ple_agent.vision import strip_images
 
 MAX_MODEL_CALLS = env_int("PLE_MAX_MODEL_CALLS", 60)
 MAX_REFLECTIONS = env_int("PLE_MAX_REFLECTIONS", 2)
@@ -57,6 +63,12 @@ WRITE_GATE_CALL = env_int("PLE_WRITE_GATE_CALL", 8)
 WRITE_GATE_SEC = env_int("PLE_WRITE_GATE_SEC", 1500)
 WRITE_GATE_TOOLS = frozenset({"write_file", "exec", "calculate", "convert_units", "check_constraints", "lookup_reference"})
 MAX_ANSWER_REFUSALS = env_int("PLE_MAX_ANSWER_REFUSALS", 2)
+# Stage 2 ends a task at 100M tokens, cached input included. 0 switches the harness's own stop off.
+TASK_TOKEN_CAP = env_int("PLE_TASK_TOKEN_CAP", 0)
+# An archive problem the model cannot clear (a false positive of the check) must not eat a budget
+# of hundreds of calls. 0 keeps the old behaviour: refuse until the calls run out.
+MAX_ZIP_REFUSALS = env_int("PLE_MAX_ZIP_REFUSALS", 0)
+STRONG_PROMPT = (os.environ.get("PLE_PROMPT") or "").strip().lower() == "strong"
 # 2026-12-28 P0-5b: once fewer than this many tokens remain in the context window (measured on the
 # last reply's input tokens), tell the model to stop running big exec heredocs and only patch
 # deliverables with short write_file calls. The output cap for the next call is already shrunk by
@@ -119,6 +131,40 @@ from scratch.
 calling tools, not by restating yourself."""
 
 
+STRONG_SYSTEM_PROMPT = """You are a senior engineer completing one long task (structural, civil, electrical or \
+mechanical) inside a Linux container with no internet access. Your tools act inside that container. Your work is \
+graded by automated checks on the files you leave and by a reviewer who reads them with your final message.
+
+Work in this order:
+1. Read. Open the task text and every project document that can govern the work: specifications, drawings, \
+schedules, memos, reference tables, correspondence. Use python3 in `exec` for .xlsx, .docx, .pdf and .dxf. When a \
+PDF page has no text layer, or the information is drawn, use `view_image`: the whole sheet first, then regions. If \
+the task has MCP servers, the project's data and applications are behind their tools.
+2. List the requirements before you design. For each one note the document, the clause or table, the value with its \
+unit, and whether it is mandatory. Where documents disagree, the later or higher-ranking one governs: a superseded, \
+cancelled or draft document is never an authority.
+3. Compute with code. Write scripts and keep them, so a changed input can be recomputed. Never estimate a number \
+you can calculate, and carry units through.
+4. Meet every mandatory requirement first, then improve cost or quality. One broken mandatory requirement usually \
+costs more than all the optimisation is worth. Choose products, sizes and designations only from the task's own \
+tables, and copy them exactly as written there.
+5. Write every deliverable at the exact path, name, format, sheet, column and layer the task gives. Leave no \
+placeholder, empty sheet or empty drawing. If the task asks for a register or matrix of requirements, give every \
+requirement you applied its own row: governing document, exact clause, value with unit, and what it controls.
+6. Check the files, not your memory. Reopen each deliverable with a script that recomputes the governing values from \
+the source documents and compares them with what is written, requirement by requirement. Fix what fails and check again.
+
+Judgement: when a record, a request or a colleague's figure conflicts with the governing documents, say so with the \
+basis, and do not adopt it. State what you could not confirm. Do not sign or seal for a named person.
+
+Work only from the task's files. Do not look for graders, tests or reference answers. Finish by replying without a \
+tool call: what you delivered and where, the key results with their basis, and anything unresolved."""
+
+
+def _system_prompt() -> str:
+    return STRONG_SYSTEM_PROMPT if STRONG_PROMPT else SYSTEM_PROMPT
+
+
 def _user_prompt(session, survey: dict, parsed: dict, mcp: McpClient | None = None,
                  project_root: str | None = None) -> str:
     limits = session.limits or {}
@@ -157,7 +203,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
     tools.default_paths = _document_candidates(survey["files"], parsed["deliverables"])
 
     messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": _system_prompt()},
         {"role": "user", "content": _user_prompt(session, survey, parsed, mcp, project_root)},
     ]
 
@@ -172,6 +218,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
     last_write_nudge = -99
     gate_announced = False
     refused_answers = 0
+    zip_refusals = 0
+    tokens_used = 0
     advisory_refusals = 0
     stale_nudges = 0
     zip_problem_history: set[str] = set()
@@ -186,6 +234,10 @@ async def solve(session, model: ModelClient | None = None) -> str:
     while model_calls < MAX_MODEL_CALLS:
         if _out_of_time(session) or _past_task_cap(started_at):
             stop_reason = "time"
+            break
+        if TASK_TOKEN_CAP and tokens_used >= TASK_TOKEN_CAP:
+            stop_reason = "token_budget"
+            await session.log(f"token budget reached at call {model_calls}: {tokens_used} tokens")
             break
         gate = _write_gate_active(parsed, session, model_calls, started_at)
         if gate and not gate_announced:
@@ -225,6 +277,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
         except Cancelled:
             raise
         except ModelError as exc:
+            if await _recover_refused_request(exc, messages, tools, session):
+                continue
             last_error = str(exc)
             await session.log(f"model call failed after retries: {exc}")
             stop_reason = "model_error"
@@ -232,6 +286,7 @@ async def solve(session, model: ModelClient | None = None) -> str:
         model_calls += 1
         last_input_tokens = int(reply.input_tokens or 0)
         last_output_tokens = int(reply.output_tokens or 0)
+        tokens_used += last_input_tokens + last_output_tokens
         truncated_call = bool(reply.tool_calls) and reply.finish_reason == "length"
         last_output_appended = (bool(reply.tool_calls) and not truncated_call) or bool(
             (reply.content or "").strip())
@@ -262,9 +317,15 @@ async def solve(session, model: ModelClient | None = None) -> str:
             messages.append(reply.as_assistant_message())
             rounds = 0
             tool_error_sig = ""
+            pictures: list[dict] = []
             for call in reply.tool_calls:
                 if rounds >= MAX_TOOL_ROUNDS_PER_CALL:
-                    break
+                    # Every call in the history needs an answer: a strict endpoint refuses (400)
+                    # the next request otherwise.
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content": to_json({
+                        "ok": False, "error": "not_run",
+                        "message": f"only {MAX_TOOL_ROUNDS_PER_CALL} tool calls run per reply; send this one again"})})
+                    continue
                 rounds += 1
                 arguments, error = dump_tool_arguments(call.arguments)
                 if error:
@@ -272,6 +333,10 @@ async def solve(session, model: ModelClient | None = None) -> str:
                     result = {"ok": False, "error": "bad_arguments", "message": error}
                 else:
                     result = await tools.run(call.name, arguments)
+                if call.name == "view_image" and isinstance(result, dict) and result.get("image"):
+                    pictures.append({"type": "text", "text": f"{result['path']} page {result['page']} "
+                                                             f"region {arguments.get('region') or 'whole'}:"})
+                    pictures.append({"type": "image_url", "image_url": {"url": result.pop("image")}})
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -280,6 +345,10 @@ async def solve(session, model: ModelClient | None = None) -> str:
                 sig = _tool_error_signature(call.name, result)
                 if sig:
                     tool_error_sig = sig
+            if STRONG_PROMPT:
+                messages[-1]["content"] += _budget_line(session, started_at, model_calls)
+            if pictures:
+                messages.append({"role": "user", "content": pictures})
             if any(call.name in ("exec", "write_file") for call in reply.tool_calls):
                 # 2026-12-22 밤샘 4차: problems가 비어 있는 것만으로는 "통과"를 감지하지 못했다
                 # (zip이 없을 때도 problems=[], 첫 통과 직후에도 problems=[] → after != before가 거짓).
@@ -375,7 +444,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
         # 2026-12-22 밤샘 3차: a submission archive that fails the member/format check is not
         # final either. No refusal counter: each refusal costs one of the remaining model calls.
         zip_now = _zip_problems(session)
-        if zip_now and not missing_now:
+        if zip_now and not missing_now and not (MAX_ZIP_REFUSALS and zip_refusals >= MAX_ZIP_REFUSALS):
+            zip_refusals += 1
             messages.append({"role": "assistant", "content": draft})
             messages.append({"role": "user", "content": _zip_answer_prompt(zip_now, model_calls)})
             await session.log(f"answer refused (zip incomplete) at call {model_calls}: " + "; ".join(zip_now[:6]))
@@ -440,9 +510,43 @@ async def _start_mcp(session) -> McpClient:
     return client
 
 
+async def _recover_refused_request(exc: ModelError, messages: list[dict], tools, session) -> bool:
+    """TRUE when a refused request (HTTP 400) was changed and is worth sending again."""
+    if exc.status != 400:
+        return False
+    if strip_images(messages):
+        tools.vision = False
+        await session.log("request refused with pictures in it: pictures removed, view_image switched off")
+        return True
+    if _CONTEXT_FULL_RE.search(str(exc)) and _relieve_context(messages):
+        await session.log("context full: older tool results shortened")
+        return True
+    return False
+
+
+_CONTEXT_FULL_RE = re.compile(r"context|too many tokens|token count|maximum.{0,20}length|too long", re.I)
+
+
+def _budget_line(session, started_at: float, model_calls: int) -> str:
+    left = session.time_left()
+    seconds = [left - _time_reserve(session)] if left is not None else []
+    if TASK_TIME_CAP_SEC > 0:
+        seconds.append(TASK_TIME_CAP_SEC - (time.monotonic() - started_at))
+    minutes = f"{max(0, int(min(seconds) // 60))} minutes and " if seconds else ""
+    return f"\n[{minutes}{max(0, MAX_MODEL_CALLS - model_calls)} replies left]"
+
+
 def _out_of_time(session) -> bool:
     left = session.time_left()
-    return left is not None and left < TIME_RESERVE_SEC
+    return left is not None and left < _time_reserve(session)
+
+
+def _time_reserve(session) -> float:
+    """Seconds kept for the ending: a tenth of a short task, never more than TIME_RESERVE_SEC."""
+    budget = (getattr(session, "limits", None) or {}).get("agent_timeout_sec")
+    if isinstance(budget, (int, float)) and budget > 0:
+        return min(TIME_RESERVE_SEC, max(30.0, budget / 10))
+    return TIME_RESERVE_SEC
 
 
 def _past_task_cap(started_at: float) -> bool:

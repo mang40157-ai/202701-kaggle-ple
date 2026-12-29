@@ -9,6 +9,7 @@ transient (429, 5xx, timeouts, dropped connections) and never repeat a 400.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import random
@@ -75,7 +76,11 @@ def context_window() -> int:
 
 def context_guard_start() -> int:
     """Input-token count from which the output cap is shrunk to the remaining window."""
-    return max(0, _env_int("PLE_CONTEXT_GUARD_START", CONTEXT_GUARD_START_DEFAULT))
+    window = context_window()
+    default = CONTEXT_GUARD_START_DEFAULT
+    if window != CONTEXT_WINDOW_DEFAULT:
+        default = max(0, window - _output_cap() - 2 * CONTEXT_GUARD_RESERVE)
+    return max(0, _env_int("PLE_CONTEXT_GUARD_START", default))
 
 
 def next_input_estimate(input_tokens: int, output_tokens: int, output_appended: bool = True) -> int:
@@ -85,6 +90,18 @@ def next_input_estimate(input_tokens: int, output_tokens: int, output_appended: 
         return 0
     extra = max(0, int(output_tokens or 0)) if output_appended else 0
     return base + extra + CONTEXT_GROWTH_ALLOWANCE
+
+
+def model_attempts() -> int:
+    return max(1, _env_int("PLE_MODEL_ATTEMPTS", MAX_ATTEMPTS))
+
+
+def model_timeout() -> float:
+    return float(max(60, _env_int("PLE_MODEL_TIMEOUT_SEC", int(BASE_TIMEOUT_SEC))))
+
+
+def _flag(name: str, default: bool) -> bool:
+    return _env_int(name, int(default)) > 0
 
 
 def guarded_output_cap(predicted_input_tokens: int, base_cap: int | None = None) -> int:
@@ -128,10 +145,26 @@ class Reply:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    # The message as the endpoint returned it, when the model needs its own fields back.
     assistant_message: dict[str, Any] = field(default_factory=dict)
     attempts: int = 1
 
     def as_assistant_message(self) -> dict[str, Any]:
+        """The turn to append to the history.
+
+        Gemini refuses (400) a tool call that comes back without its thought signature, which
+        is one of the endpoint's own fields, so a provider message is returned as it came. Only
+        arguments that are not a JSON object are replaced: a strict endpoint refuses those too,
+        and the model already gets the parse error as that call's result.
+        """
+        if self.assistant_message:
+            message = copy.deepcopy(self.assistant_message)
+            message["role"] = "assistant"
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") or {}
+                if dump_tool_arguments(function.get("arguments"))[1] or not function.get("arguments"):
+                    function["arguments"] = "{}"
+            return message
         message: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
         if self.tool_calls:
             message["tool_calls"] = [
@@ -172,16 +205,17 @@ class ModelClient:
             api_key=os.environ.get("OPENAI_API_KEY") or "not-provided",
             base_url=os.environ.get("OPENAI_BASE_URL") or None,
             max_retries=0,
-            timeout=httpx.Timeout(BASE_TIMEOUT_SEC, connect=CONNECT_TIMEOUT_SEC),
+            timeout=httpx.Timeout(model_timeout(), connect=CONNECT_TIMEOUT_SEC),
         )
 
     def _timeout_for_call(self) -> float:
+        base = model_timeout()
         if self.session is None:
-            return BASE_TIMEOUT_SEC
+            return base
         left = self.session.time_left()
         if left is None:
-            return BASE_TIMEOUT_SEC
-        return max(30.0, min(BASE_TIMEOUT_SEC, left - 45.0))
+            return base
+        return max(30.0, min(base, left - 45.0))
 
     def next_output_cap(self) -> int:
         """Cap for the next call when the caller does not pass one: shrink it near the window end."""
@@ -196,17 +230,24 @@ class ModelClient:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature,
         }
+        send_temperature = _flag("PLE_SEND_TEMPERATURE", True)
+        if send_temperature:
+            kwargs["temperature"] = temperature
+        effort = os.environ.get("PLE_REASONING_EFFORT") or ""
+        if effort:
+            kwargs["reasoning_effort"] = effort
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
         limit = max_output_tokens if max_output_tokens is not None else self.next_output_cap()
         if limit:
-            kwargs["max_tokens"] = int(limit)
+            # reasoning models take the newer name, which covers hidden reasoning as well
+            kwargs["max_completion_tokens" if effort else "max_tokens"] = int(limit)
 
+        attempts = model_attempts()
         last_error: ModelError | None = None
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             if self.session is not None:
                 left = self.session.time_left()
                 if left is not None and left < 60:
@@ -214,7 +255,8 @@ class ModelClient:
             call_kwargs = kwargs
             if attempt > 1 and last_error is not None and (last_error.status or 0) >= 500:
                 call_kwargs = dict(kwargs)
-                call_kwargs["temperature"] = retry_temperature(temperature, attempt)
+                if send_temperature:
+                    call_kwargs["temperature"] = retry_temperature(temperature, attempt)
                 if tools:
                     # A copy: the loop's own message list must not keep the retry hint.
                     call_kwargs["messages"] = list(messages) + [
@@ -239,9 +281,11 @@ class ModelClient:
                     (reply.content or "").strip())
                 return reply
 
-            if not last_error.retryable or attempt == MAX_ATTEMPTS:
+            if not last_error.retryable or attempt == attempts:
                 raise last_error
-            delay = min(30.0, (2 ** attempt) + random.random())
+            # shared capacity (429) needs minutes, not seconds: with 8 attempts this waits ~6 min
+            ceiling = 30.0 if attempts <= MAX_ATTEMPTS else 120.0
+            delay = min(ceiling, (2 ** attempt) + random.random())
             if self.session is not None:
                 left = self.session.time_left()
                 if left is not None:
@@ -304,9 +348,16 @@ def _to_reply(response: Any, attempt: int, output_cap: int | None = None) -> Rep
         input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0,
         output_tokens=output_tokens,
         cache_read_tokens=int(getattr(details, "cached_tokens", 0) or 0) if details else 0,
-        assistant_message={},
+        assistant_message=_provider_message(message) if _flag("PLE_KEEP_PROVIDER_FIELDS", False) else {},
         attempts=attempt,
     )
+
+
+def _provider_message(message: Any) -> dict[str, Any]:
+    try:
+        return message.model_dump(exclude_none=True)
+    except AttributeError:
+        return {}
 
 
 def dump_tool_arguments(raw: str) -> tuple[dict[str, Any] | None, str]:

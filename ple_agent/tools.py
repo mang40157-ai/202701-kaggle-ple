@@ -29,6 +29,7 @@ from . import guard
 from . import parse as parse_module
 from . import reference as reference_module
 from . import units as unit_table
+from . import vision
 from .mcp import McpClient, McpError
 from .protocol import Cancelled, TaskError
 
@@ -36,7 +37,8 @@ from .protocol import Cancelled, TaskError
 # input tokens; with the proxy's NUM_CTX 32,768 the context was exhausted at call 20 (32,136 in,
 # 629 out cut by length). Cap every tool result at 4,500 chars (head + tail kept) so the context
 # lasts through the write-and-fix steps that follow the write gate.
-MAX_TOOL_RESULT_CHARS = 4_500
+# A profile with a larger window raises it (ple_agent/profile.py).
+MAX_TOOL_RESULT_CHARS = max(2_500, int(os.environ.get("PLE_MAX_TOOL_RESULT_CHARS") or 4_500))
 MAX_LOOKUP_FILES = 4
 MAX_LOOKUP_BYTES = 1_000_000
 
@@ -274,6 +276,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+VIEW_IMAGE_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "view_image",
+        "description": "Look at a picture: an image file or one page of a PDF (a drawing, a figure, a scanned "
+                       "page with no text layer). Look at the whole sheet first, then pass a region to read "
+                       "small text, dimensions and symbols.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "page": {"type": "integer", "description": "PDF page or image frame, from 1 (default 1)."},
+                "region": {
+                    "type": "array", "items": {"type": "number"},
+                    "description": "[left, top, right, bottom] as fractions 0-1 of the sheet, from its top left.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+
 MCP_GENERIC_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -328,6 +353,7 @@ class ToolRunner:
         self.project_root = project_root or getattr(session, "workdir", "/") or "/"
         self.calls: list[str] = []
         self.errors: list[str] = []
+        self.vision = env_int("PLE_VISION", 0) > 0
 
     def _resolve(self, path: str) -> str:
         """Relative paths resolve against the task root (the project directory the task names).
@@ -352,9 +378,10 @@ class ToolRunner:
 
     def schemas(self) -> list[dict[str, Any]]:
         """The tool schemas for this task's model calls."""
+        own = list(TOOL_SCHEMAS) + ([VIEW_IMAGE_SCHEMA] if self.vision else [])
         if self.mcp is None or not self.mcp.servers:
-            return list(TOOL_SCHEMAS)
-        return list(TOOL_SCHEMAS) + self.mcp.schemas() + MCP_GENERIC_SCHEMAS
+            return own
+        return own + self.mcp.schemas() + MCP_GENERIC_SCHEMAS
 
     # ------------------------------------------------------------- dispatch
     async def run(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -425,6 +452,39 @@ class ToolRunner:
             )
         payload["content"] = _clip(text, MAX_TOOL_RESULT_CHARS - 1000)
         return payload
+
+    async def _tool_view_image(self, args: dict[str, Any]) -> dict[str, Any]:
+        """The picture travels under `image`; the loop takes it out of the JSON result."""
+        if not self.vision:
+            return {"ok": False, "error": "no_pictures",
+                    "message": "this model endpoint takes no pictures: read the file with code instead"}
+        path = self._resolve(str(args.get("path") or "").strip())
+        if not path:
+            return {"ok": False, "error": "missing_path", "message": "path is required"}
+        guard.check_path(path, self.session.workdir, tool="view_image")
+        data = await self._read_whole(path)
+        try:
+            seen = vision.render(data, args.get("page") or 1, args.get("region"))
+        except vision.VisionError as exc:
+            return {"ok": False, "error": "cannot_render", "message": str(exc)}
+        return {"ok": True, "path": path, "page": int(args.get("page") or 1), "pages": seen["pages"],
+                "width": seen["width"], "height": seen["height"], "image": seen["data_uri"],
+                "note": "the picture is in the next message"}
+
+    async def _read_whole(self, path: str) -> bytes:
+        """One read returns at most 10 MB (docs/protocol.md), so a larger file comes in parts."""
+        first = await self.session.read_bytes(path)
+        if not first["truncated"]:
+            return first["data"]
+        folder = "/tmp/.ple_view"
+        await self.session.exec(
+            f"rm -rf {folder} && mkdir -p {folder} && split -b 8000000 -d -a 3 {_shell_quote(path)} {folder}/p",
+            timeout_sec=120)
+        parts = []
+        for index in range(int(first["size"]) // 8_000_000 + 1):
+            parts.append((await self.session.read_bytes(f"{folder}/p{index:03d}"))["data"])
+        await self.session.exec(f"rm -rf {folder}", timeout_sec=30)
+        return b"".join(parts)
 
     async def _tool_write_file(self, args: dict[str, Any]) -> dict[str, Any]:
         path = self._resolve(str(args.get("path") or "").strip())
