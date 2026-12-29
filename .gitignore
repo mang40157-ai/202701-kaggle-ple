@@ -30,3 +30,5 @@ desktop.ini
 
 # Local model proxy run files (generated, key stays on the machine)
 local/run/
+docs/writeup.md
+figures/
