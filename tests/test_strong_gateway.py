@@ -160,7 +160,7 @@ LOOK = {"name": "exec", "arguments": {"command": "ls"}}
 
 
 class StrongGatewayTest(unittest.IsolatedAsyncioTestCase):
-    async def _run(self, turns, model="gemini-4-hydrogen", files=None, **gateway):
+    async def _run(self, turns, model="gemini-4-hydrogen", files=None, task=TASK, **gateway):
         with tempfile.TemporaryDirectory() as tmp, StrictGateway(turns, **gateway) as fake:
             root = Path(tmp)
             for name, data in (files or {}).items():
@@ -169,10 +169,10 @@ class StrongGatewayTest(unittest.IsolatedAsyncioTestCase):
             try:
                 entry.wait_until_listening()
                 evaluator = FakeEvaluator(root)
-                done = await evaluator.run(entry.port, TASK, timeout=60)
+                done = await evaluator.run(entry.port, task, timeout=60)
             finally:
                 entry.stop()
-            hello = root / "hello.txt"
+            hello = root / ("mcp.txt" if task.get("mcp_servers") else "hello.txt")
             return done, (hello.read_text() if hello.is_file() else None), fake, evaluator
 
     async def test_two_tool_turns_reach_done_without_a_refused_request(self):
@@ -185,6 +185,19 @@ class StrongGatewayTest(unittest.IsolatedAsyncioTestCase):
         done, hello, fake, _ = await self._run([[LOOK] * 11, [WRITE_HELLO]])
         self.assertEqual(fake.refusals, [])
         self.assertEqual(hello, "HELLO\n")
+
+    async def test_the_kit_mcp_task_passes_on_the_strong_path(self):
+        from tests.test_mcp import WORD, McpStub
+        from tests.test_mcp_e2e import MCP_TASK
+
+        with McpStub() as stub:
+            task = {**MCP_TASK, "mcp_servers": [{"name": "apps", "url": stub.url, "transport": "streamable-http"}]}
+            _, word, fake, evaluator = await self._run(
+                [[{"name": "mcp__apps__secret_word", "arguments": {}}],
+                 [{"name": "write_file", "arguments": {"path": "/app/mcp.txt", "content": WORD}}]], task=task)
+        self.assertEqual(fake.refusals, [])
+        self.assertEqual((word or "").strip(), WORD)
+        self.assertIn("http", evaluator.request_types)
 
     async def test_a_scanned_page_reaches_the_model_as_a_picture(self):
         look = {"name": "view_image", "arguments": {"path": "/app/sheet.png", "region": [0, 0, 0.5, 0.5]}}

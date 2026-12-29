@@ -631,6 +631,11 @@ class ToolRunner:
             matched.append({"server": tool.server, "name": tool.name,
                             "description": tool.description[:200],
                             "parameters": list((tool.input_schema.get("properties") or {}).keys())[:20]})
+        if len(matched) <= 8 and MAX_TOOL_RESULT_CHARS >= 20_000:
+            # a narrow search is the model asking how to call the tool: show the whole schema
+            for entry in matched:
+                entry["input_schema"] = next(t.input_schema for t in self.mcp.tools
+                                             if (t.server, t.name) == (entry["server"], entry["name"]))
         payload: dict[str, Any] = {
             "ok": True,
             "total": len(matched),
