@@ -33,9 +33,10 @@ REASONING_TOKENS = 6000
 class StrictGateway:
     """Replays tool calls, refusing what the real gateway refuses."""
 
-    def __init__(self, turns: list[list[dict]], refuse_images: bool = False):
+    def __init__(self, turns: list[list[dict]], refuse_images: bool = False, efforts: tuple = ()):
         self.turns = list(turns)
         self.refuse_images = refuse_images
+        self.efforts = efforts
         self.requests: list[dict] = []
         self.refusals: list[str] = []
         ref = self
@@ -70,6 +71,8 @@ class StrictGateway:
 
     def problem(self, body: dict) -> str:
         messages = body.get("messages") or []
+        if self.efforts and body.get("reasoning_effort") not in self.efforts:
+            return f"Invalid reasoning_effort: {body.get('reasoning_effort')}"
         for index, message in enumerate(messages):
             if self.refuse_images and isinstance(message.get("content"), list):
                 if any(part.get("type") == "image_url" for part in message["content"]):
@@ -184,6 +187,11 @@ class StrongGatewayTest(unittest.IsolatedAsyncioTestCase):
     async def test_every_parallel_tool_call_gets_an_answer(self):
         done, hello, fake, _ = await self._run([[LOOK] * 11, [WRITE_HELLO]])
         self.assertEqual(fake.refusals, [])
+        self.assertEqual(hello, "HELLO\n")
+
+    async def test_a_refused_reasoning_level_is_lowered_once(self):
+        _, hello, fake, _ = await self._run([[LOOK], [WRITE_HELLO]], efforts=("low", "medium", "high"))
+        self.assertEqual(len(fake.refusals), 1)
         self.assertEqual(hello, "HELLO\n")
 
     async def test_the_kit_mcp_task_passes_on_the_strong_path(self):

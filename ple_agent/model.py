@@ -13,6 +13,7 @@ import copy
 import json
 import os
 import random
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -201,6 +202,7 @@ class ModelClient:
         self.last_input_tokens = 0
         self.last_output_tokens = 0
         self.last_output_appended = True
+        self.effort = os.environ.get("PLE_REASONING_EFFORT") or ""
         self._client = AsyncOpenAI(
             api_key=os.environ.get("OPENAI_API_KEY") or "not-provided",
             base_url=os.environ.get("OPENAI_BASE_URL") or None,
@@ -225,6 +227,17 @@ class ModelClient:
                                         self.last_output_appended)
         return guarded_output_cap(predicted)
 
+    def _lower_effort(self, kwargs: dict[str, Any]) -> bool:
+        """An endpoint that refuses a reasoning level gets "high", then none; kept for later calls."""
+        if not self.effort:
+            return False
+        self.effort = "" if self.effort == "high" else "high"
+        if self.effort:
+            kwargs["reasoning_effort"] = self.effort
+        else:
+            kwargs.pop("reasoning_effort", None)
+        return True
+
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
                    temperature: float = 0.0, max_output_tokens: int | None = None) -> Reply:
         kwargs: dict[str, Any] = {
@@ -234,7 +247,7 @@ class ModelClient:
         send_temperature = _flag("PLE_SEND_TEMPERATURE", True)
         if send_temperature:
             kwargs["temperature"] = temperature
-        effort = os.environ.get("PLE_REASONING_EFFORT") or ""
+        effort = self.effort
         if effort:
             kwargs["reasoning_effort"] = effort
         if tools:
@@ -281,6 +294,8 @@ class ModelClient:
                     (reply.content or "").strip())
                 return reply
 
+            if last_error.status == 400 and _EFFORT_RE.search(str(last_error)) and self._lower_effort(kwargs):
+                continue
             if not last_error.retryable or attempt == attempts:
                 raise last_error
             # shared capacity (429) needs minutes, not seconds: with 8 attempts this waits ~6 min
@@ -292,6 +307,9 @@ class ModelClient:
                     delay = min(delay, max(1.0, left - 90.0))
             await asyncio.sleep(delay)
         raise last_error or ModelError("model call failed")
+
+
+_EFFORT_RE = re.compile(r"reasoning|effort|thinking.?level", re.I)
 
 
 def _classify(exc: Exception) -> ModelError:
