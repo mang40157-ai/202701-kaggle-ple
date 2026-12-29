@@ -2443,15 +2443,24 @@ def check():
                 except Exception:
                     pass
     res["invalid"].extend(_cross_checks(csv_tables, task_root))
+    # P0-16: a register held in a workbook sheet is checked by the same register rules as a CSV
+    # register. One sheet per workbook: the one named Register, else the workbook's first sheet
+    # (the sheet a grader reads for a register). Other cross-file checks stay on the CSV tables.
+    xreg = {}
+    _by_file = {}
+    for _k in xlsx_tables:
+        _fn, _sep, _sn = _k.partition("[")
+        _by_file.setdefault(_fn, []).append((_sn.rstrip("]"), _k))
+    for _fn, _items in _by_file.items():
+        _pick = next((k for sn, k in _items if sn.strip().lower() == "register"), _items[0][1])
+        xreg[_pick] = xlsx_tables[_pick]
     try:
-        # P0-16: a register held in a workbook sheet (any .xlsx member) is checked by the same
-        # register rules as a CSV register; other cross-file checks stay on the CSV plan tables.
-        res["invalid"].extend(_register_check(xlsx_tables))
+        res["invalid"].extend(_register_check(xreg))
     except Exception as exc:
         res["invalid"].append("register check failed: " + str(exc)[:100])
     try:
         reg_tables = dict(csv_tables)
-        reg_tables.update(xlsx_tables)
+        reg_tables.update(xreg)
         res["register_info"] = _register_info(reg_tables)
     except Exception:
         res["register_info"] = {}

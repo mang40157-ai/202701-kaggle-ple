@@ -2495,6 +2495,19 @@ class P16WorkbookRegisterTest(unittest.TestCase):
         # and the same zip check with the documents the hard rows cite still gets the table
         self.assertIn("UFC 3-230-13", harness._ZIP_CHECK_TEMPLATE)
 
+    def test_register_sheet_is_the_one_checked_when_it_is_not_first(self):
+        book = self._book({
+            "Notes": [["note", "text"], ["a", "b"]],
+            "Register": [self.HEADER, ["AA-01", "3", "63 psf", "snow"],
+                         ["BB-02", "5.1", "43.66 psf", "x"], ["CC-03", "5.1", "480 plf", "y"]],
+        })
+        res = self._check({"constraint_register.xlsx": book, "plan.md": self.NARRATIVE}, self.DOCS)
+        self.assertEqual(res["invalid"], [])
+        info = res.get("register_info") or {}
+        self.assertEqual(info.get("file"), "constraint_register.xlsx")
+        self.assertEqual(info.get("rows"), 3)
+        self.assertEqual(info.get("documents"), ["AA-01", "BB-02", "CC-03"])
+
     def test_prompts_name_the_workbook_register_file(self):
         import harness
 
