@@ -302,7 +302,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
                             await session.log(f"zip regression at call {model_calls}: "
                                               + "; ".join(regressed[:3])[:400])
                         messages.append({"role": "user",
-                                         "content": _zip_fix_prompt(after_zip, model_calls, regressed)})
+                                         "content": _zip_fix_prompt(after_zip, model_calls, regressed,
+                                                                    (_register_info_from_state(after_state) or {}).get("file"))})
                         await session.log(f"zip check at call {model_calls}: " + "; ".join(after_zip[:6]))
                     elif before_state.get("checked") and stale_nudges < 3:
                         # P0-8b: the model edited submission_temp/*.csv but never rebuilt the archive,
@@ -563,6 +564,77 @@ _NUMERIC_HEADER_RE = re.compile(
 
 def _is_filler(v):
     return str(v).strip().lower() in _FILLER_TOKENS
+
+def _xlsx_book_tables(data):
+    """P0-16: read every sheet of an .xlsx workbook with the stdlib only -> {sheet: rows of strings}.
+
+    The zip check compares a workbook's tables with the same cross-file rules as CSV members; the
+    openpyxl block stays the structural gate, this reader feeds the table checks (and still works
+    where openpyxl is absent). Cell references give the column so a sparse row never shifts."""
+    out = {}
+    try:
+        zz = zipfile.ZipFile(io.BytesIO(data))
+        names = zz.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            raw = zz.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+            for si in re.findall(r"<si[^>]*>(.*?)</si>", raw, re.S):
+                shared.append(html.unescape("".join(re.findall(r"<t[^>]*>(.*?)</t>", si, re.S))))
+        wb = zz.read("xl/workbook.xml").decode("utf-8", "replace")
+        rels = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = zz.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+            for m in re.finditer(r'<Relationship[^>]*?Id="([^"]+)"[^>]*?Target="([^"]+)"', rr):
+                rels[m.group(1)] = m.group(2)
+            for m in re.finditer(r'<Relationship[^>]*?Target="([^"]+)"[^>]*?Id="([^"]+)"', rr):
+                rels[m.group(2)] = m.group(1)
+        sheets = re.findall(r'<sheet[^>]*?name="([^"]+)"[^>]*?r:id="([^"]+)"', wb)
+        for sname, rid in sheets:
+            tgt = rels.get(rid, "")
+            t = tgt.lstrip("/")
+            path = t if t.startswith("xl/") else "xl/" + t
+            if path not in names:
+                cand = [n for n in names if tgt and n.endswith(os.path.basename(tgt))]
+                path = cand[0] if cand else ""
+            if not path:
+                continue
+            raw = zz.read(path).decode("utf-8", "replace")
+            rows = []
+            for rm in re.finditer(r"<row[^>]*>(.*?)</row>", raw, re.S):
+                cells = {}
+                for cm in re.finditer(r'<c([^>]*?)(?:/>|>(.*?)</c>)', rm.group(1), re.S):
+                    attrs, inner = cm.group(1) or "", cm.group(2) or ""
+                    tm = re.search(r't="([^"]*)"', attrs)
+                    tp = tm.group(1) if tm else ""
+                    refm = re.search(r'r="([A-Z]+)\d+"', attrs)
+                    col = 0
+                    if refm:
+                        for ch in refm.group(1):
+                            col = col * 26 + (ord(ch) - 64)
+                        col -= 1
+                    t = re.search(r"<t[^>]*>(.*?)</t>", inner, re.S)
+                    v = re.search(r"<v>(.*?)</v>", inner, re.S)
+                    if t is not None:
+                        val = html.unescape(t.group(1))
+                    elif v is not None:
+                        vv = v.group(1)
+                        if tp == "s":
+                            try:
+                                val = shared[int(vv)]
+                            except Exception:
+                                val = vv
+                        else:
+                            val = html.unescape(vv)
+                    else:
+                        val = ""
+                    cells[col] = str(val)
+                if cells and any(str(x).strip() for x in cells.values()):
+                    rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+            if rows:
+                out[html.unescape(sname)] = rows
+    except Exception:
+        return {}
+    return out
 
 def _text_problem(name, low, txt):
     """P0-2: csv/json/md/txt/yaml members need real content, not 25-byte dummy rows."""
@@ -895,13 +967,39 @@ _REGISTER_HARD_ROWS = (
     "VD-05 | strainer | temporary strainer | 40 mesh; "
     "CX-01 | TM-4 | turnover milestone | day 47"
 )
-_REGISTER_HELP = (
+_REGISTER_HELP_HEAD = (
     "hard requirement missing from the register → its families do not count; a "
     "superseded/cancelled/non-adopted document as authority fails the register. Keep the columns "
     "id,document,clause,requirement,value,items_bound — every row starts with an id (1,2,3,...), "
     "e.g. `2,UFC 3-230-13,5-3.7,flush velocity,3.28 ft/s,X`. Add these hard rows as "
-    "document | clause | requirement | value: " + _REGISTER_HARD_ROWS
+    "document | clause | requirement | value: "
 )
+_REGISTER_HELP = _REGISTER_HELP_HEAD + _REGISTER_HARD_ROWS
+_REGISTER_HELP_GENERIC = (
+    "hard requirement missing from the register → its families do not count; a "
+    "superseded/cancelled/non-adopted document as authority fails the register. Keep the columns and "
+    "row order your template defines — one row per requirement you applied, with the governing "
+    "document code (never SPEC), its clause/section/table, the value with units and what it binds"
+)
+
+def _register_help(docs):
+    """P0-16: the example hard rows are kept only for a task whose documents they cite; any other
+    task gets the format-only guidance (no other task's numbers leak into its prompt)."""
+    entries = [e.strip() for e in _REGISTER_HARD_ROWS.split(";") if e.strip()]
+    if not entries or not docs:
+        return _REGISTER_HELP_GENERIC
+    stems = [set(t for t in re.split(r"[^a-z0-9]+", os.path.splitext(fn)[0].lower()) if t)
+             for fn in docs]
+    keep = []
+    for e in entries:
+        cite = set(t for t in re.split(r"[^a-z0-9]+", e.split("|")[0].strip().lower()) if t)
+        if cite and any(cite <= st for st in stems):
+            keep.append(e)
+    if not keep:
+        return _REGISTER_HELP_GENERIC
+    if len(keep) == len(entries):
+        return _REGISTER_HELP
+    return _REGISTER_HELP_HEAD + "; ".join(keep)
 
 def _register_check(tables):
     problems = []
@@ -952,9 +1050,25 @@ def _register_check(tables):
         if superseded:
             notes.append("row(s) " + ", ".join(superseded[:4])
                          + " cite a superseded/cancelled document — cite the current revision instead")
+        if docs:
+            cited = []
+            for r in data:
+                doc = str(r[di]).strip() if di < len(r) else ""
+                if _is_filler(doc):
+                    continue
+                m2 = _match_document(doc, docs)
+                if m2 is not None and not _SUPERSEDED_RE.search(m2):
+                    code = _doc_code(m2)
+                    if code not in cited:
+                        cited.append(code)
+            if len(cited) < min(3, len(_current_doc_codes(docs))):
+                notes.append("cites only " + str(len(cited)) + " current task document(s)"
+                             + (" (" + ", ".join(cited[:4]) + ")" if cited else "")
+                             + " — the register is scored on recall: add one row per requirement you "
+                               "applied, with the governing document code, clause and value")
         if notes:
             # P0-7c: one combined line per file; P0-8: the help is the compressed hard-row table.
-            problems.append(name + ": " + "; ".join(notes) + " — " + _REGISTER_HELP)
+            problems.append(name + ": " + "; ".join(notes) + " — " + _register_help(docs))
     return problems
 
 def _register_info(tables):
@@ -982,7 +1096,7 @@ def _register_info(tables):
             code = _doc_code(match)
             if code not in cited:
                 cited.append(code)
-        return {"rows": len(data), "documents": cited}
+        return {"file": name.split("[")[0], "rows": len(data), "documents": cited}
     return {}
 
 # --- P0-8: schedule resource checks; every fact is read from the task documents (no task names) ---
@@ -2201,6 +2315,7 @@ def check():
         res["invalid"].append("not a zip archive")
         return
     csv_tables = {}
+    xlsx_tables = {}
     member_text = []
     z = zipfile.ZipFile(zip_path)
     names = z.namelist()
@@ -2281,6 +2396,11 @@ def check():
                         pass
                     except Exception as exc:
                         res["invalid"].append(name + ": workbook failed to open (" + str(exc)[:80] + ")")
+                    try:
+                        for _sname, _srows in _xlsx_book_tables(data).items():
+                            xlsx_tables[name + "[" + _sname + "]"] = _srows
+                    except Exception:
+                        pass
         elif low.endswith(".pdf"):
             if data[:5] != b"%PDF-" or data.rstrip()[-5:] != b"%%EOF":
                 res["invalid"].append(name + ": not a valid PDF (header/trailer)")
@@ -2324,7 +2444,15 @@ def check():
                     pass
     res["invalid"].extend(_cross_checks(csv_tables, task_root))
     try:
-        res["register_info"] = _register_info(csv_tables)
+        # P0-16: a register held in a workbook sheet (any .xlsx member) is checked by the same
+        # register rules as a CSV register; other cross-file checks stay on the CSV plan tables.
+        res["invalid"].extend(_register_check(xlsx_tables))
+    except Exception as exc:
+        res["invalid"].append("register check failed: " + str(exc)[:100])
+    try:
+        reg_tables = dict(csv_tables)
+        reg_tables.update(xlsx_tables)
+        res["register_info"] = _register_info(reg_tables)
     except Exception:
         res["register_info"] = {}
     try:
@@ -2442,7 +2570,8 @@ def _pivot_prompt(signature: str) -> str:
     )
 
 
-def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] | None = None) -> str:
+def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] | None = None,
+                    reg_file: str | None = None) -> str:
     left = max(0, MAX_MODEL_CALLS - model_calls)
     # P0-9: compressed (1,445 -> ~950 chars) — two consecutive zip messages in P0-8d pushed the
     # input to 31,922/32,768 tokens and calls 18-20 were cut off before they could edit anything.
@@ -2451,6 +2580,17 @@ def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] 
     reg = ("REGRESSION — your last edit brought back a problem that was already fixed: "
            + "; ".join(str(r)[:160] for r in (regressed or [])[:2]) + ". Undo that edit or fix only it. "
            if regressed else "")
+    # P0-16: the register sentence names the register file the task actually uses (a workbook
+    # register has no hard-row list above it, so it gets the row rule instead).
+    if reg_file and not str(reg_file).lower().endswith(".csv"):
+        reg_sentence = ("For " + str(reg_file) + " add one row for every requirement you applied — there is "
+                        "no row list above: take the document code (never SPEC), clause/section/table, the "
+                        "value with units and what it binds from the task documents — a hard requirement "
+                        "missing from the register forfeits every family it governs.")
+    else:
+        reg_sentence = ("For constraint_register.csv add the hard "
+                        "rows listed above with the real document code (never SPEC), clause, value and items_bound — "
+                        "a hard requirement missing from the register forfeits every family it governs.")
     return (
         "SUBMISSION CHECK FAILED — the archive is not a complete submission yet: "
         + "; ".join(problems[:8])
@@ -2466,9 +2606,7 @@ def _zip_fix_prompt(problems: list[str], model_calls: int, regressed: list[str] 
           "activities that share a crew or skid unit, and copy each skid_id from flush_plan.csv. "
           "Real formats: xlsx=openpyxl, dxf=ezdxf, pdf=reportlab, "
           "csv/json/md=text. Replace every `--`/blank skeleton row and every empty JSON object or zero "
-          "total with numbers you actually computed in python3. For constraint_register.csv add the hard "
-          "rows listed above with the real document code (never SPEC), clause, value and items_bound — "
-          "a hard requirement missing from the register forfeits every family it governs. Use stdlib "
+          "total with numbers you actually computed in python3. " + reg_sentence + " Use stdlib "
           "csv/json/zipfile + openpyxl; pandas is NOT installed."
     )
 
@@ -2495,12 +2633,17 @@ def _zip_passed_prompt(calls_left: int, register_info: dict | None = None,
     if isinstance(register_info, dict):
         rows = register_info.get("rows")
         docs = register_info.get("documents") or []
+        fname = str(register_info.get("file") or "constraint_register.csv")
         if isinstance(rows, int) and rows < 10:
-            reg = (f" Your constraint_register.csv has only {rows} row(s) citing {len(docs)} document(s) "
+            tail = ("real document code, clause, requirement, value and items_bound "
+                    "(stdlib csv/json/zipfile or openpyxl; pandas is NOT installed)."
+                    if fname.lower().endswith(".csv") else
+                    "governing document code, clause/section/table, value with units and what it binds, "
+                    "in the columns your template defines (openpyxl for .xlsx; pandas is NOT installed).")
+            reg = (f" Your {fname} has only {rows} row(s) citing {len(docs)} document(s) "
                    f"({', '.join(docs[:5]) or 'none'}): the register is scored on recall and a hard requirement "
                    "missing from it makes every family it governs not passed. Add one row for every "
-                   "requirement you applied — real document code, clause, requirement, value and items_bound "
-                   "(stdlib csv/json/zipfile or openpyxl; pandas is NOT installed).")
+                   "requirement you applied — " + tail)
     adv = ""
     if advisories:
         adv = (" VALUE CHECK: these codes in your deliverables appear in no task document — confirm "

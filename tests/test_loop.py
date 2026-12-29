@@ -930,6 +930,16 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
     )
     DOCS = ("23_25_16_PCW_Cleaning_Flushing_and_Passivation_Rev3.docx",
             "M-601_PCW_Pipe_Schedule_RevC.xlsx")
+    # P0-16: the task documents the hard-row guide cites (its entries are kept only for a task whose
+    # documents they match; see P16WorkbookRegisterTest).
+    HARD_DOCS = ("UFC_3-230-13_Industrial_Water_Treatment_Operation_and_Maintenance_2023.pdf",
+                 "DOE-HDBK-1012-3-92_Fluid_Flow_Volume_3.pdf",
+                 "40_CFR_403_General_Pretreatment_Regulations_2024.pdf",
+                 "SW-01_Construction_Water_Availability_Memo.docx",
+                 "SW-03_Sanitary_Sewer_Discharge_Authorization.pdf",
+                 "23_21_16_Hydronic_Piping_excerpt_Rev3.docx",
+                 "VD-05_Temporary_Strainer_and_Hose_Data.pdf",
+                 "CX-01_Turnover_Milestones_RevB.xlsx")
 
     def _check(self, files: dict, docs=DOCS):
         import contextlib
@@ -1013,7 +1023,7 @@ class CrossFileConsistencyTest(unittest.IsolatedAsyncioTestCase):
         register = ("id,document,clause,requirement,value,items_bound\n"
                     "1,SPEC,CL.3.9,Conductivity limit,50,Rinse\n"
                     "2,SPEC,CL.3.9,pH range,8.5-9.5,Passivation\n")
-        result = self._check({"constraint_register.csv": register}, docs=self.DOCS)
+        result = self._check({"constraint_register.csv": register}, docs=self.DOCS + self.HARD_DOCS)
         joined = " | ".join(result["invalid"])
         self.assertIn("hard requirement missing", joined)
         self.assertIn("document | clause | requirement | value", joined)
@@ -2383,3 +2393,119 @@ class P15DeliverableIntegrityTest(unittest.TestCase):
         s = _S()
         s._zip_state = {"advisories": ["design.xlsx: ZIP-Q"]}
         self.assertEqual(harness._zip_advisories(s), ["design.xlsx: ZIP-Q"])
+
+
+class P16WorkbookRegisterTest(unittest.TestCase):
+    """P0-16: a constraint register kept in a workbook (.xlsx) sheet is read by the same register
+    checks as a CSV register — row count, document citations and the document-coverage guard — and
+    the register guide shows example hard rows only for a task whose documents they cite."""
+
+    NARRATIVE = "# Plan\n\n" + "\n".join(["Line of the design basis narrative."] * 5) + "\n"
+    HEADER = ["document", "clause", "value", "applies_to"]
+
+    @staticmethod
+    def _book(sheets):
+        import io
+
+        from openpyxl import Workbook
+
+        wb = Workbook()
+        wb.remove(wb.active)
+        for name, rows in sheets.items():
+            ws = wb.create_sheet(name)
+            for row in rows:
+                ws.append(list(row))
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def _check(self, files, docs):
+        import contextlib
+        import io
+        import json
+        import os
+        import tempfile
+        import zipfile
+        import harness
+
+        with tempfile.TemporaryDirectory() as td:
+            for name in docs:
+                with open(os.path.join(td, name), "wb") as fh:
+                    fh.write(b"doc")
+            path = os.path.join(td, "sub.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                for name, data in files.items():
+                    z.writestr(name, data)
+            script = harness._zip_check_script(path, list(files), task_root=td)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                exec(compile(script, "zipcheck", "exec"), {})
+        line = [ln for ln in out.getvalue().splitlines() if ln.startswith("PLE_ZIP_CHECK=")][0]
+        return json.loads(line.split("=", 1)[1])
+
+    DOCS = ("AA-01_Basis_of_Design.docx", "BB-02_Design_Criteria.pdf", "CC-03_Deck_Catalogue.pdf")
+
+    def test_xlsx_register_rows_and_documents_are_reported(self):
+        book = self._book({"Register": [
+            self.HEADER,
+            ["AA-01", "3", "63 psf", "snow"],
+            ["BB-02", "5.1", "43.66 psf", "snow factor"],
+            ["CC-03", "5.1", "480 plf", "shear"],
+        ]})
+        res = self._check({"register.xlsx": book, "plan.md": self.NARRATIVE}, self.DOCS)
+        self.assertEqual(res["invalid"], [])
+        self.assertEqual(res.get("register_info"),
+                         {"file": "register.xlsx", "rows": 3, "documents": ["AA-01", "BB-02", "CC-03"]})
+
+    def test_thin_xlsx_register_is_flagged_with_document_coverage(self):
+        book = self._book({"Register": [
+            self.HEADER,
+            ["AA-01", "3", "63 psf", "snow"],
+        ]})
+        res = self._check({"constraint_register.xlsx": book, "plan.md": self.NARRATIVE}, self.DOCS)
+        joined = " | ".join(res["invalid"])
+        self.assertIn("constraint_register.xlsx[Register]", joined)
+        self.assertIn("only 1 requirement row(s)", joined)
+        self.assertIn("cites only 1 current task document(s)", joined)
+        self.assertEqual((res.get("register_info") or {}).get("rows"), 1)
+
+    def test_xlsx_register_citing_no_task_document_is_flagged(self):
+        book = self._book({"Register": [
+            self.HEADER,
+            ["ZZ-99", "2", "1 psf", "x"],
+            ["ZZ-99", "3", "2 psf", "y"],
+            ["ZZ-99", "4", "3 psf", "z"],
+        ]})
+        res = self._check({"constraint_register.xlsx": book, "plan.md": self.NARRATIVE}, self.DOCS)
+        joined = " | ".join(res["invalid"])
+        self.assertIn("matches no task document file", joined)
+        self.assertIn("cites only 0 current task document(s)", joined)
+
+    def test_other_tasks_get_format_only_register_help(self):
+        """The example hard rows cite documents of one task only; a task with other documents must
+        never see those numbers in its zip-check message."""
+        import harness
+
+        book = self._book({"Register": [self.HEADER, ["AA-01", "3", "63 psf", "snow"]]})
+        res = self._check({"constraint_register.xlsx": book, "plan.md": self.NARRATIVE}, self.DOCS)
+        joined = " | ".join(res["invalid"])
+        self.assertIn("document code (never SPEC)", joined)
+        for foreign in ("UFC 3-230-13", "403.5(b)(2)", "62000 + 30000", "14-21 days"):
+            self.assertNotIn(foreign, joined)
+        # and the same zip check with the documents the hard rows cite still gets the table
+        self.assertIn("UFC 3-230-13", harness._ZIP_CHECK_TEMPLATE)
+
+    def test_prompts_name_the_workbook_register_file(self):
+        import harness
+
+        text = harness._zip_passed_prompt(5, {"file": "constraint_register.xlsx", "rows": 3,
+                                              "documents": ["AA-01", "BB-02"]})
+        self.assertIn("Your constraint_register.xlsx has only 3 row(s)", text)
+        self.assertIn("openpyxl", text)
+        fix = harness._zip_fix_prompt(["constraint_register.xlsx[Register]: x"], 20, None,
+                                      "constraint_register.xlsx")
+        self.assertIn("For constraint_register.xlsx add one row", fix)
+        self.assertNotIn("add the hard rows listed above", fix)
+        # the CSV register prompt is unchanged
+        csv_fix = harness._zip_fix_prompt(["constraint_register.csv: x"], 20)
+        self.assertIn("add the hard rows listed above", csv_fix)
