@@ -2238,5 +2238,45 @@ class P13PlanRepairTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await harness._repair_plan(tools2, session, parsed, ["flush_plan.csv: ..."]))
 
 
+    async def test_ensure_runs_plan_repair_even_when_zip_check_is_clean(self):
+        import harness
+
+        class Tools:
+            project_root = "/app"
+
+            def __init__(self):
+                self.cmds = []
+
+            async def run(self, name, arguments):
+                self.cmds.append((name, arguments))
+                return {"ok": True, "output": "__plan_repair__ rows=56 added=40 chem_rows=24 acts=59 "
+                                               "makespan=766.0 sewer=405649/500000 maxday=76961 "
+                                               "cmk=500.0(fallback) window=1128\n"}
+
+        class Session:
+            workdir = "/app"
+
+            def __init__(self):
+                self.written = ["/app/output/submission.zip"]
+                self._zip_state = {"checked": True, "problems": [], "report": {}}
+                self.logs = []
+
+            def time_left(self):
+                return 1000.0
+
+            async def log(self, text):
+                self.logs.append(text)
+
+        tools, session = Tools(), Session()
+        parsed = {"deliverables": ["/app/output/submission.zip"], "instruction": ""}
+        answer = await harness._ensure_deliverables(None, [], tools, session, parsed, "done", 40)
+        self.assertEqual(answer, "done")
+        self.assertGreaterEqual(len(tools.cmds), 1)
+        first_cmd = tools.cmds[0][1]["command"]
+        self.assertIn("__plan_repair__", first_cmd)
+        self.assertNotIn("__TASK_ROOT__", first_cmd)
+        self.assertTrue(any("auto-repair plan:" in lg for lg in session.logs))
+
+
 if __name__ == "__main__":
     unittest.main()
