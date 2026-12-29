@@ -142,6 +142,28 @@ def pack(root: Path, record: dict) -> dict:
 
 
 class ContractLoopTest(unittest.IsolatedAsyncioTestCase):
+    async def test_an_input_named_in_the_instruction_is_not_asked_for_and_the_message_is_clean(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "readings.json").write_text('{"a": 1}')
+            memo = str(root / "memo.md")
+            task = {**TASK, "workdir": str(root),
+                    "instruction": f"Read {root}/readings.json and write the memo to {memo}."}
+            turns = [[{"name": "write_file", "arguments": {"path": memo, "content": "Reading a is 1.\n"}}]]
+            with StrictGateway(turns) as fake:
+                entry = StrongEntry(fake.port, "gemini-4-hydrogen")
+                try:
+                    entry.wait_until_listening()
+                    evaluator = ShellEvaluator(root)
+                    done = await evaluator.run(entry.port, task, timeout=60)
+                finally:
+                    entry.stop()
+            self.assertEqual(done["final_message"], "done")
+            self.assertIn(f"Named deliverables (write to these exact paths): {memo}\n",
+                          fake.requests[0]["messages"][1]["content"])
+            self.assertEqual((root / "readings.json").read_text(), '{"a": 1}')
+            self.assertTrue(any("model calls: 2" in log for log in evaluator.logs))
+
     async def test_the_model_sees_the_contract_and_is_told_what_is_missing(self):
         for model in ("gemini-4-hydrogen", "gemma-4-26b"):
             with self.subTest(model), tempfile.TemporaryDirectory() as folder:

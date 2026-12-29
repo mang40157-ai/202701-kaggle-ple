@@ -289,7 +289,7 @@ class EntrySmokeTest(unittest.IsolatedAsyncioTestCase):
                 entry.stop()
 
         self.assertEqual(done.get("type"), "done", done)
-        self.assertIn("/app/hello.txt", done.get("final_message", ""))
+        self.assertTrue(done.get("final_message"))
         self.assertEqual(written, "HELLO\n")
         self.assertTrue(any(u.get("model") for u in evaluator.usage), "token usage must be reported")
         self.assertEqual(model.requests, 2)

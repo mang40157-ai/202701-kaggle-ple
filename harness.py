@@ -73,6 +73,8 @@ MAX_ZIP_REFUSALS = env_int("PLE_MAX_ZIP_REFUSALS", 0)
 SUBMISSION_CHECK = env_int("PLE_SUBMISSION_CHECK", 1) > 0
 # Characters of the prompt given to the output contract (ple_agent/contract.py). 0 switches it off.
 CONTRACT_CHARS = env_int("PLE_CONTRACT_CHARS", 3500)
+# 1 appends the run statistics to the final message, which a reviewer reads as part of the work.
+FINAL_REPORT = env_int("PLE_FINAL_REPORT", 1) > 0
 STRONG_PROMPT = (os.environ.get("PLE_PROMPT") or "").strip().lower() == "strong"
 # 2026-12-28 P0-5b: once fewer than this many tokens remain in the context window (measured on the
 # last reply's input tokens), tell the model to stop running big exec heredocs and only patch
@@ -207,7 +209,8 @@ async def solve(session, model: ModelClient | None = None) -> str:
 
     survey = await tools.survey()
     parsed = parse_module.parse_input(session.instruction)
-    parsed["deliverables"] = _resolve_deliverables(parsed.get("deliverables") or [], project_root)
+    parsed["deliverables"] = await _without_inputs(
+        session, _resolve_deliverables(parsed.get("deliverables") or [], project_root))
     tools.default_paths = _document_candidates(survey["files"], parsed["deliverables"])
 
     contract = await _read_contract(session, project_root)
@@ -499,8 +502,33 @@ async def solve(session, model: ModelClient | None = None) -> str:
     draft = await _ensure_deliverables(client, messages, tools, session, parsed, draft, model_calls)
     if _zip_problems(session) and stop_reason == "verified":
         stop_reason = "submission_incomplete"
-    return _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error,
-                         mcp)
+    report = _final_message(session, tools, parsed, draft, stop_reason, reflections, model_calls, last_error, mcp)
+    await session.log("run report:\n" + report)
+    return report if FINAL_REPORT else _reader_message(session, parsed, draft)
+
+
+_OUTPUT_DIR_RE = re.compile(r"/(?:output|outputs|out|submission|submissions|deliverables?|results?)/", re.I)
+
+
+async def _without_inputs(session, paths: list[str]) -> list[str]:
+    """Drops paths that already hold a file: an instruction names its inputs too.
+
+    Counting an input as a deliverable still to be written made the loop ask for it, and the
+    model overwrote project data. A starter file in an output folder stays a deliverable.
+    """
+    asked = [p for p in paths if not _OUTPUT_DIR_RE.search(p)]
+    if not asked:
+        return paths
+    command = "for p in " + " ".join(shlex.quote(p) for p in asked) + '; do [ -s "$p" ] && echo "PLE_INPUT=$p"; done; true'
+    try:
+        result = await session.exec(command, timeout_sec=30)
+    except TaskError:
+        return paths
+    present = {line[len("PLE_INPUT="):] for line in str(result.get("output") or "").splitlines()
+               if line.startswith("PLE_INPUT=")}
+    if present:
+        await session.log(f"inputs, not deliverables: {sorted(present)}")
+    return [p for p in paths if p not in present]
 
 
 async def _read_contract(session, project_root: str) -> str:
@@ -1954,6 +1982,24 @@ async def _package_zip_from_sibling_files(tools: ToolRunner, session, parsed: di
             await _refresh_written(session, tools, parsed)
             if not _missing_deliverables(parsed, session):
                 return
+
+
+def _reader_message(session, parsed: dict, answer: str) -> str:
+    """What the reviewer reads with the files: the answer, and what is honestly unfinished.
+
+    Tool and call statistics stay in the run log. The reviewer of a memo is not their reader.
+    """
+    parts = [answer.strip()] if answer.strip() else []
+    missing = [path for path in parsed["deliverables"] if not _is_written(session, path)]
+    if not parts:
+        written = ", ".join(session.written) if session.written else "none"
+        parts.append(f"The work ended before a summary was written. Files delivered: {written}.")
+    if missing:
+        parts.append("Not delivered: " + ", ".join(missing[:5]) + ".")
+    issues = _zip_problems(session)
+    if issues:
+        parts.append("Known defects in the package: " + "; ".join(issues[:8]) + ".")
+    return "\n\n".join(parts)[:100_000]
 
 
 def _final_message(session, tools: ToolRunner, parsed: dict, answer: str, stop_reason: str,

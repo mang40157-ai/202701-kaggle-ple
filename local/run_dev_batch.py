@@ -118,7 +118,9 @@ def collect(entry: Path, out: Path, task: dict) -> dict:
     message = folder / "final_message.md"
     text = message.read_text(encoding="utf-8", errors="replace") if message.is_file() else ""
     files = sum(1 for p in (folder / "files").rglob("*") if p.is_file()) if (folder / "files").is_dir() else 0
-    calls = re.findall(r"model calls: (\d+)", text)
+    # the harness logs its own statistics; the evaluator keeps that log beside the trial
+    logs = [p.read_text(encoding="utf-8", errors="replace") for p in out.glob(f"{result.get('trial') or '-'}/agent/*.txt")]
+    calls = re.findall(r"model calls: (\d+)", "\n".join(logs))
     tokens = result.get("tokens") or {}
     row.update(measured=int(bool(result.get("measured"))), score=result.get("score") or 0.0,
                status=str(result.get("status") or "")[:200], seconds=result.get("seconds") or "",

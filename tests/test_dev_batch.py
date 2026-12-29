@@ -38,8 +38,9 @@ out.mkdir(parents=True)
 score = {{"task-a": 0.25}}.get(task, 0.0)
 if score:
     d = entry / "artifacts" / task / "files" / "app"; d.mkdir(parents=True, exist_ok=True)
-    (d / "a.zip").write_text("x"); (d.parent.parent / "final_message.md").write_text("ok\\nVerification: verified; model calls: 12.")
-(out / "results.json").write_text(json.dumps({{"judge_model": "j", "tasks": [{{"id": task, "score": score, "measured": True,
+    (d / "a.zip").write_text("x"); (d.parent.parent / "final_message.md").write_text("ok")
+    log = out / "attempt1" / task / "agent"; log.mkdir(parents=True); (log / "h.txt").write_text("Verification: verified; model calls: 12.")
+(out / "results.json").write_text(json.dumps({{"judge_model": "j", "tasks": [{{"id": task, "score": score, "measured": True, "trial": "attempt1/" + task,
     "status": "ok", "seconds": 60, "tokens": {{"input": 1000, "output": 50}}}}]}}))
 """
 
