@@ -35,7 +35,7 @@ A test fails the build if a dev task's name, document codes or values appear in 
 | `roof-deck-design`, same commit | 0.014 | yes |
 | `seismic-diaphragm-shear`, three commits later | 0.000 | no |
 
-In the 0.770 run, the repair had written 51 of the 53 plan rows. Each step looked like progress because I measured each step on the task I was fixing. The lesson is procedural: **a change counted only when it was measured on tasks it was not written for.** From then on I ran batches, not single tasks.
+In the run that first reached 0.35, the repair had written 51 of the 53 plan rows. Of the 41 graded runs in my logs up to then (`reports/run-history.csv`), 30 were on this one task, and 23 of the 29 dev tasks had never been graded. Each step looked like progress because I measured it on the task I was fixing. An earlier warning went unread: six small tasks I wrote myself had averaged 0.83, and the first official one scored 0. The lesson is procedural: **a change counted only when it was measured on tasks it was not written for.** From then on I ran batches, not single tasks.
 
 ### 3.2 A strong model fails on a weak model's limits
 
@@ -102,7 +102,7 @@ For the small model, more budget was not the limit. At one commit, 40 calls of a
 ## 7. What to trust, and what not to
 
 - Dev scores come from single runs. Differences on one task are not evidence; I compare means over the same tasks.
-- Tasks scored by an LLM judge used {{JUDGE}} as the local judge, so those scores are provisional.
+- Tasks scored by an LLM judge were judged by {{JUDGE}}, the same small model that did the work, so those scores are provisional. The kit's result files still print its default judge's name.
 - Files in `artifacts/` were produced by the local model at the commits listed in the ledger, not by the Stage 2 model.
 - The scripted dev graders are public. While developing, I read the code and reports of those for the cooling and roof tasks. The harness never reads a grader, and the code that profited from that reading is the code I removed.
 
