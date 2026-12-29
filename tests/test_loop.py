@@ -2280,3 +2280,35 @@ class P13PlanRepairTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class P14GoverningControlRangeTest(unittest.TestCase):
+    """P0-14: maintenance control range at FINAL_FILL (H08) — programme band from the UFC text,
+    copper-inhibitor azole row, softened top-up wording, SF-1 daily rule, flow raised to make the
+    skid capability the governing margin — all doc-driven, no task literals."""
+
+    def _script(self):
+        import harness
+        tpl = harness._PLAN_REPAIR_TEMPLATE
+        script = (tpl.replace("__ZIP_PATH__", "'x.zip'").replace("__TASK_ROOT__", "'/none'")
+                  .replace("__CMK_FALLBACK__", "500.0"))
+        return tpl, script
+
+    def test_h08_blocks_compile_and_carry_no_task_literals(self):
+        tpl, script = self._script()
+        compile(script, "plan_repair", "exec")
+        for lit in ("TA-90", "SV-2", "SF-1", "88,000", "88000", "17.12", "676.5", "615"):
+            self.assertNotIn(lit, tpl)
+        for frag in ("maintenance control range", "copper inhibitor minimum",
+                     "MAKEUP (softened, %s)",
+                     "GOVERNING CONSTRAINT %s: skid capability (margin %.2f)",
+                     "H03_TARGET = 0.02"):
+            self.assertIn(frag, tpl)
+
+    def test_governing_flow_refinement_and_softener_day_rule_exist(self):
+        tpl, _ = self._script()
+        self.assertIn("def _mg(qq, stage):", tpl)
+        self.assertIn("qcap_fl", tpl)      # equipment maximum dP bounds the flush flow
+        self.assertIn("soft_day", tpl)     # one softened turnover fill per calendar day
+        self.assertIn("minimum of\\s*(\\d+)\\s*ppm\\s+of\\s+tolyltriazole", tpl)
+        self.assertIn("SOFTENED WATER OUTLET", tpl)

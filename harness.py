@@ -3591,6 +3591,35 @@ def _main():
     if m:
         rinse_frac = float(m.group(1)) / 100.0
 
+    # maintenance control ranges (UFC 6-2.2.x paragraphs: "maintain a <species> level of X to Y ppm"
+    # followed by "pH of A to B") and the copper-inhibitor minimum ("minimum of N ppm of ...")
+    maint_band = {}
+    tta_min = None
+    if ufc:
+        tu = re.sub(r"\s+", " ", ufc)
+        mm = re.search(r"maintain a molybdate level of\s*(\d+)\s*to\s*(\d+)\s*ppm", tu, re.I)
+        if mm:
+            mp = re.search(r"pH of\s*(\d+(?:\.\d+)?)\s*to\s*(\d+(?:\.\d+)?)", tu[mm.end():mm.end() + 260], re.I)
+            if mp:
+                maint_band["molybdate-azole"] = (float(mm.group(1)), float(mm.group(2)),
+                                                 float(mp.group(1)), float(mp.group(2)))
+        mm = re.search(r"maintain a polysilicate level of\s*(\d+)\s*to\s*(\d+)\s*ppm", tu, re.I)
+        if mm:
+            mp = re.search(r"pH of\s*(\d+(?:\.\d+)?)\s*to\s*(\d+(?:\.\d+)?)", tu[mm.end():mm.end() + 200], re.I)
+            if mp:
+                maint_band["polysilicate-azole"] = (float(mm.group(1)), float(mm.group(2)),
+                                                    float(mp.group(1)), float(mp.group(2)))
+        mm = re.search(r"minimum of\s*(\d+)\s*ppm\s+of\s+tolyltriazole", tu, re.I)
+        if mm:
+            tta_min = float(mm.group(1))
+    # softened-water outlet id from the site logistics drawing (SV-n SOFTENED WATER OUTLET)
+    soft_outlet = None
+    for _fn, tx in dxfs.items():
+        for _s in tx:
+            mm = re.search(r"\b(SV-\d+)\b\s+SOFTENED WATER OUTLET", _s, re.I)
+            if mm:
+                soft_outlet = mm.group(1).upper()
+
     missing = []
     for nm, val in (("nu", nu), ("hx_floor", hx_floor), ("other_floor", other_floor), ("susp", susp),
                     ("disp", disp_lo), ("clean_h", clean_h), ("recirc_h", recirc_h),
@@ -3836,9 +3865,58 @@ def _main():
         if qcap is not None:
             lim_ff = min(lim_ff, qcap * 0.98)
         q_ff = min(q_flush, math.floor(lim_ff * 10.0) / 10.0) if lim_ff >= 1.0 else round(qmax_ff * 0.9, 1)
+        # governing-margin design (23 25 16 cl.1.6): lift the flow from the velocity floor towards
+        # the skid's capability so the skid head margin is the smallest design margin, held at a
+        # clear target margin; a faster flush also shortens the pumping hours
+        def _mg(qq, stage):
+            av = _skid_head(ty, qq / k)
+            rq = _req_head(cid, qq, stage, ty, k)
+            return (av - rq) / max(av, 1e-9) if av > 0 else -1.0
+        _FLUSH_ST = ("INITIAL_FLUSH", "CHEM_CLEAN", "DRAIN_RINSE", "PASSIVATE")
+        H03_TARGET = 0.02
+        # equipment maximum allowable pressure drop bounds the flush flow (H17): the components
+        # that are not bypassed stay in the path through the flush and cleaning stages
+        qcap_fl = None
+        for eq in e["eqs"]:
+            if eq["bypass"] or eq["rated_gpm"] <= 0 or eq["dp_rated"] <= 0 or eq["max_dp"] <= 0:
+                continue
+            cap = eq["rated_gpm"] * math.sqrt(eq["max_dp"] / eq["dp_rated"])
+            qcap_fl = cap if qcap_fl is None else min(qcap_fl, cap)
+        q_hi = qmax
+        if qcap_fl is not None:
+            q_hi = min(q_hi, qcap_fl * 0.98)
+        if q_hi < e["q_req"]:
+            q_hi = e["q_req"]
+        if qmax >= e["q_req"]:
+            m0 = min(_mg(e["q_req"], s) for s in _FLUSH_ST)
+            if m0 > H03_TARGET + 1e-9 and q_hi > e["q_req"]:
+                a, b = e["q_req"], q_hi
+                for _ in range(60):
+                    mid = 0.5 * (a + b)
+                    if min(_mg(mid, s) for s in _FLUSH_ST) >= H03_TARGET:
+                        a = mid
+                    else:
+                        b = mid
+                qf_c = math.floor(a * 10.0 + 1e-9) / 10.0
+                while qf_c > e["q_req"] and min(_mg(qf_c, s) for s in _FLUSH_ST) < H03_TARGET - 1e-9:
+                    qf_c -= 0.1
+                q_flush = qf_c
+        q_ff_c = min(q_flush, math.floor(lim_ff * 10.0) / 10.0) if lim_ff >= 1.0 else round(qmax_ff * 0.9, 1)
+        if _mg(q_ff_c, "FINAL_FILL") < H03_TARGET:
+            a, b = 1.0, q_ff_c
+            if _mg(1.0, "FINAL_FILL") >= H03_TARGET:
+                for _ in range(60):
+                    mid = 0.5 * (a + b)
+                    if _mg(mid, "FINAL_FILL") >= H03_TARGET:
+                        a = mid
+                    else:
+                        b = mid
+                q_ff_c = math.floor(a * 10.0 + 1e-9) / 10.0
+        q_ff = q_ff_c
         e.update({"skid": label, "stype": ty, "k": k, "kw": kw, "q_flush": round(q_flush, 1),
                   "q_ff": round(q_ff, 1), "qmax": qmax, "qmax_ff": qmax_ff,
-                  "head_ok": qmax >= e["q_req"]})
+                  "head_ok": qmax >= e["q_req"],
+                  "h03_margin": min([_mg(q_flush, s) for s in _FLUSH_ST] + [_mg(q_ff, "FINAL_FILL")])})
         if not e["head_ok"]:
             print("__plan_repair__ note=flow_below_floor_%s q=%.1f need=%.1f skid=%s qmax=%.1f" % (cid, q_flush, e["q_req"], label, qmax))
 
@@ -4017,6 +4095,8 @@ def _main():
                     _set(row, C["wv"], "%.0f" % fill)
                     _set(row, C["dv"], "0")
                     _set(row, C["route"], "NONE")
+                    if e["vs"] > e["vf"] + 0.5 and soft_outlet:
+                        _set(row, C["wsrc"], "MAKEUP (softened, %s)" % soft_outlet)
                     finest = min([eq["max_particle"] for eq in e["eqs"] if eq.get("max_particle")], default=None)
                     _set(row, C["prot"], _prot_final(finest))
                     need = fill / (q * 60.0) + recirc_h
@@ -4094,16 +4174,6 @@ def _main():
             mm = re.search(nm + r"[^A-Za-z]{0,20}?(\d+)\s*-\s*(\d+)\s*ppm\s+as\s+" + re.escape(sp) + r"\s+(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)", tu, re.I)
             if mm:
                 pas_band[sp] = (float(mm.group(1)), float(mm.group(2)), float(mm.group(3)), float(mm.group(4)))
-    # maintenance ranges (UFC 6-2.2.3..6-2.2.5 paragraphs)
-    maint_band = {}
-    if ufc:
-        tu = re.sub(r"\s+", " ", ufc)
-        for key, pat in (("molybdate-azole", r"molybdate[^.]{0,220}?(\d+)\s*(?:to|-|–)\s*(\d+)\s*ppm[^.]{0,80}?pH\s*(\d+(?:\.\d+)?)\s*(?:to|-|–)\s*(\d+(?:\.\d+)?)"),
-                         ("polysilicate-azole", r"polysilicate[^.]{0,220}?(\d+)\s*(?:to|-|–)\s*(\d+)\s*ppm[^.]{0,80}?pH\s*(\d+(?:\.\d+)?)\s*(?:to|-|–)\s*(\d+(?:\.\d+)?)")):
-            mm = re.search(pat, tu, re.I)
-            if mm:
-                maint_band[key] = tuple(float(x) for x in mm.groups())
-
     new_chem = [chdr]
     # keep valid non-rewritten rows (product must be on the quote and not a stage we rewrite)
     for r in crows_all[1:]:
@@ -4163,6 +4233,38 @@ def _main():
                                "%.3f" % qty, cr["unit"], _pkgs(qty, pas_pid),
                                "%g" % band[2], "%g" % band[3], "14", "UFC 3-230-13",
                                "Table 5-15" if pas_species == "SiO2" else "Table 5-15"))
+        # maintenance inhibitor at FINAL_FILL (UFC 6-2.2.x): residual at the lower end of the
+        # programme band, pH target in the lower half of the band; under RETAIN_AND_TOP_UP the
+        # retained passivation charge is already standing, so the top-up buys only the difference
+        # (23 25 16 cl.3.8)
+        mb = maint_band.get(prog)
+        if mb is None:
+            print("__plan_repair__ skipped=no_maint_band_%s" % cid)
+            return
+        m_lo, m_hi, mph_lo, mph_hi = mb
+        ppm_m = m_lo
+        eff_m = max(0.0, ppm_m - ppm)
+        qty_m = _prod_qty(eff_m, vs, pas_pid) if eff_m > 0 else 0.0
+        if qty_m is None:
+            qty_m = 0.0
+        new_chem.append(_ccell(cid, "FINAL_FILL", prog, pas_pid, pas_species, "%g" % ppm_m, "%.2f" % vs,
+                               "%.3f" % qty_m, cr["unit"], _pkgs(qty_m, pas_pid) if qty_m > 0 else 0,
+                               "%g" % mph_lo, "%g" % round(mph_lo + 0.5 * (mph_hi - mph_lo), 1), "",
+                               "UFC 3-230-13", "6-2.2 maintenance control range"))
+        # copper-wetted circuit: azole copper inhibitor at the maintenance minimum
+        has_cu = bool(e["cu_pipe"] or any("copper" in eq["wetted"] for eq in e["eqs"]))
+        if has_cu:
+            az_pid = next((cr2["pid"] for cr2 in chem_rows if cr2["role"] == "azole"), None)
+            if az_pid is None or tta_min is None:
+                print("__plan_repair__ skipped=no_azole_product_%s az=%s tta=%s" % (
+                    cid, az_pid, tta_min))
+                return
+            cr_az = chem_meta[az_pid]
+            qty_az = _prod_qty(tta_min, vs, az_pid)
+            new_chem.append(_ccell(cid, "FINAL_FILL", prog, az_pid, cr_az["species"] or "TTA",
+                                   "%g" % tta_min, "%.2f" % vs, "%.3f" % qty_az, cr_az["unit"],
+                                   _pkgs(qty_az, az_pid), "", "", "",
+                                   "UFC 3-230-13", "6-2.2 copper inhibitor minimum"))
         e["prog"] = prog
         e["pas_pid"] = pas_pid
         e["pas_ppm"] = ppm; e["disp_pid"] = disp_pid; e["disp_ppm"] = (round((disp_lo + disp_hi) / 2.0, 2) if disp_pid else None)
@@ -4329,6 +4431,7 @@ def _main():
 
     # placement
     day_used = {}
+    soft_day = {}     # calendar day -> circuit whose softened turnover fill is placed there
     placed_end = {}   # (cid, stage) -> finish of last part
     last_act_end = {}  # (cid, stage, part) -> finish
     order_idx = {cid: i for i, cid in enumerate(cids)}
@@ -4386,6 +4489,10 @@ def _main():
                 if v > 1e-9 and day_used.get(d, 0.0) + v > 0.97 * _day_limit(d) - 1e-6:
                     ok = False
                     break
+                if a["stage"] == "FINAL_FILL" and a["water"] > 1e-9 and soft_outlet \
+                        and soft_day.get(d) is not None and soft_day[d] != a["cid"]:
+                    ok = False
+                    break
             if ok:
                 got = t
                 break
@@ -4399,6 +4506,9 @@ def _main():
         finish = round(start + dur, 2)
         for d, v in add.items():
             day_used[d] = day_used.get(d, 0.0) + v
+        if a["stage"] == "FINAL_FILL" and a["water"] > 1e-9 and soft_outlet:
+            for d in add:
+                soft_day[d] = a["cid"]
         placed_end[(a["cid"], a["stage"])] = finish
         last_act_end[(a["cid"], a["stage"], a["part"])] = finish
         if a["crew"] is not None:
@@ -4476,21 +4586,19 @@ def _main():
             makespan, sewer_total, sewer_cap, day_over[:2], over_kw[:2]))
         return
 
-    # chemical orders (lead time must arrive before first use)
-    first_use = {}
-    for a in sched:
-        if a["stage"] in ("CHEM_CLEAN", "PASSIVATE"):
-            first_use.setdefault(a["cid"], []).append(a["start"] / 24.0)
+    # chemical orders (lead time must arrive before the first scheduled use of each product,
+    # read from the chemistry rows and the schedule so every dosed stage is covered)
     prod_first = {}
-    for cid in cids:
-        e = eng[cid]
-        day0 = min([a["start"] / 24.0 for a in sched if a["cid"] == cid and a["stage"] == "CHEM_CLEAN"] or [0.0])
-        for pid in (e["cleaner"], e.get("disp_pid")):
-            if pid:
-                prod_first[pid] = min(prod_first.get(pid, 1e18), day0)
-        dayp = min([a["start"] / 24.0 for a in sched if a["cid"] == cid and a["stage"] == "PASSIVATE"] or [day0])
-        if e.get("pas_pid"):
-            prod_first[e["pas_pid"]] = min(prod_first.get(e["pas_pid"], 1e18), dayp)
+    for r in new_chem[1:]:
+        pid = str(r[CI["product_id"]]).strip().upper() if 0 <= CI["product_id"] < len(r) else ""
+        st = _canon_stage(r[CI["stage"]]) if 0 <= CI["stage"] < len(r) else ""
+        cid = str(r[CI["circuit_id"]]).strip() if 0 <= CI["circuit_id"] < len(r) else ""
+        if not pid or not st or not cid:
+            continue
+        starts = [a["start"] for a in sched if a["cid"] == cid and a["stage"] == st]
+        if starts:
+            d = min(starts) / 24.0
+            prod_first[pid] = min(prod_first.get(pid, 1e18), d)
     orders = []
     for pid, day in sorted(prod_first.items()):
         cr = chem_meta.get(pid)
@@ -4540,8 +4648,10 @@ def _main():
     fn_mop = _member("MOP.md")
     if fn_mop:
         mop = items[fn_mop].decode("utf-8", "replace")
+        prods = sorted({str(r[CI["product_id"]]).strip() for r in new_chem[1:] if CI["product_id"] < len(r) and str(r[CI["product_id"]]).strip()})
         hm = re.search(r"^#{1,6}\s*.*(safety|hazard communication).*$", mop, re.I | re.M)
         need_hz = False
+        _sect = ""
         if not hm:
             need_hz = True
         else:
@@ -4555,7 +4665,6 @@ def _main():
                            and re.search(r"\btrain|\bbrief|\binstruct", _sect, re.I)
                            and "1910.1200" in _sect)
         if need_hz:
-            prods = sorted({str(r[CI["product_id"]]).strip() for r in new_chem[1:] if CI["product_id"] < len(r) and str(r[CI["product_id"]]).strip()})
             mop += "\n\n## Safety and Hazard Communication (29 CFR 1910.1200)\n\n"
             mop += "- Safety data sheets (SDS) for each product on this scope are kept on site and available to workers (29 CFR 1910.1200(g)).\n"
             mop += "- Containers are labelled with the product identity and the applicable hazard warnings (1910.1200(f)).\n"
@@ -4563,6 +4672,18 @@ def _main():
             mop += "- Workers receive hazard communication training and information before handling any product (1910.1200(h)).\n"
             mop += "- Products handled on this scope: " + ", ".join(prods) + ".\n"
             items[fn_mop] = mop.encode("utf-8")
+        else:
+            missing_prod = [p for p in prods if p not in _sect.upper()]
+            if missing_prod:
+                mop += "\n\n## Safety and Hazard Communication (29 CFR 1910.1200) - product SDS\n\n"
+                mop += "- Safety data sheets (SDS) are held on site for: " + ", ".join(missing_prod) + ".\n"
+        # governing constraint statement per circuit (23 25 16 cl.1.6): the smallest design margin
+        # of this design is the skid capability margin computed above
+        mop += "\n\n## Governing Constraint (23 25 16 cl.1.6)\n\n"
+        for cid in cids:
+            if eng[cid].get("h03_margin") is not None:
+                mop += "GOVERNING CONSTRAINT %s: skid capability (margin %.2f)\n" % (cid, eng[cid]["h03_margin"])
+        items[fn_mop] = mop.encode("utf-8")
     tmp = zip_path + ".planrepair.tmp"
     w = zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED)
     for n, data in items.items():
@@ -4575,6 +4696,8 @@ def _main():
         round(sewer_total), round(sewer_cap),
         round(max(list(day_used.values()) or [0])),
         round(cmk, 1), cmk_note, round(window_h)))
+    print("__plan_repair_h03__ " + ", ".join("%s m=%.4f q=%.1f/%.1f skid=%s" % (
+        c, eng[c].get("h03_margin", -1), eng[c]["q_flush"], eng[c]["q_ff"], eng[c]["skid"]) for c in cids))
 
 
 try:
