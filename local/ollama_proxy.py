@@ -28,7 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 OLLAMA = "http://127.0.0.1:11434"
-MODEL_NAME = "gemma-4-26b"          # the name submission.yaml asks the proxy for
+# the name submission.yaml asks the proxy for; a second local model gets its own proxy and name
+MODEL_NAME = os.environ.get("PLE_PROXY_MODEL_NAME") or "gemma-4-26b"
 # 2026-12-28 P0-7d: context window for local smoke runs. Measured on the RTX 3060: 49,152 loads in
 # ~22 s with 279 MiB GPU memory free; 65,536 leaves only ~86 MiB (too tight). Default stays 32,768
 # so the committed entry is unchanged; a local smoke passes PLE_PROXY_NUM_CTX=49152 (and matching
@@ -166,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             think = THINK_DEFAULT
         request = {"model": TAG, "messages": to_ollama(body.get("messages") or []),
                    "stream": False, "options": options, "think": bool(think)}
+        if TAG.startswith("gpt-oss") and not think:
+            del request["think"]        # gpt-oss always reasons: leave its level to Ollama
         if body.get("tools"):
             request["tools"] = body["tools"]
         if body.get("response_format"):
